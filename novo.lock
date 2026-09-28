@@ -3,9 +3,9 @@
 [calendar-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.2"
-version = "0.0.2"
-hash = "96409f46f3946d4b40437754edc7e8a6f044521cfe286f5723ff10205a581f48"
+req = "^0.2.0"
+version = "0.2.1"
+hash = "c81b54f47ee0efd44548a81c1427880e4a001e3133333b268b8d331ccd480e42"
 
 [url-nv]
 source = "registry"
@@ -17,6 +17,6 @@ hash = "3f1a44d95e44f07215452c9fdb72dbb482ede3aea806af5268b1edd547eefa42"
 [xml-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.2"
-version = "0.0.2"
-hash = "ba9c145f633ed5b0ca2b24e763ee0a967a289a069ead2c4bc84d6631633066ac"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "ee80aa5a981dd736315d22584855de0be3e868340d1f8771a1b8fc849a279939"
