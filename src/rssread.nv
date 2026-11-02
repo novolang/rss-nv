@@ -1,7 +1,5 @@
 // rssread.nv — bytes in, one feed value and a list of notes out.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE TOLERANCE IS AN ENUM AND THE REPAIRS ARE A LIST.  `RssLenient`
 // reads what a browser would render and files an `rsserror.RssNote`
 // for every place it had to decide something; `RssStrict` turns the
@@ -23,7 +21,7 @@
 //   `stream`       bytes → a head and one entry at a time.  For a
 //                  40 MB archive feed, where holding every entry is
 //                  the thing that does not fit.
-//   `rssjson.read_json`  a JSON value → feed.
+//   `rssjson.read_value` a JSON value → feed.
 //
 // All four produce the same `rssfeed.RssFeed`, which is the point of
 // the package.
@@ -36,10 +34,1669 @@
 // This package never decides that a relative reference is worth a
 // request.
 
+use std.bytes
+use std.list
+use std.str
+use href
+use rssdate
 use rsserror
 use rssfeed
+use uri
+use xmlerror
 use xmlparse
 use xmltree
+use xmlwrite
+
+// ── the vocabulary ───────────────────────────────────────────────────
+
+// The Atom 1.0 namespace.  A root `<feed>` is Atom when it is in this
+// one, which is how the two Atom drafts are told apart.
+fn ns_atom() -> Str
+    "http://www.w3.org/2005/Atom"
+
+// The Atom 0.3 namespace, which 1.0 replaced and a few feeds still
+// serve.  A root in it is refused by name; an element inside a 1.0
+// feed that is in it is read, with the note that says a guess was made.
+fn ns_atom_draft() -> Str
+    "http://purl.org/atom/ns#"
+
+// The Dublin Core namespace, whose `date` and `creator` an RSS feed
+// uses where RSS 2.0 has no element of its own.
+fn ns_dc() -> Str
+    "http://purl.org/dc/elements/1.1/"
+
+// The `content:encoded` module's namespace, which is where the full
+// text of an RSS item usually lives.
+fn ns_content() -> Str
+    "http://purl.org/rss/1.0/modules/content/"
+
+// The XML namespace, whose `base` and `lang` attributes are the two
+// things a document inherits down its tree.
+fn ns_xml() -> Str
+    "http://www.w3.org/XML/1998/namespace"
+
+// The local name of an entry element in a format: RSS calls it an item
+// and Atom an entry, which is the one thing a stream has to know.
+fn entry_name(format: rssfeed.RssFormat) -> Str
+    if format == RssFormatRss20
+        return "item"
+    "entry"
+
+// How deep a format's entry elements sit: RSS's items are children of
+// the channel and Atom's entries of the feed, so one is a level deeper
+// than the other.  A stream finds entries by this and nothing else.
+fn entry_floor(format: rssfeed.RssFormat) -> Int
+    if format == RssFormatRss20
+        return 2
+    1
+
+// The part of a qualified name before the first colon, or the whole
+// name.  Names are compared by their local part everywhere below,
+// because a feed may spell `atom:link` with any prefix it likes.
+fn local_part(qualified: Str) -> Str
+    match str.index(qualified, ":")
+        None     => qualified
+        Some(at) => str.slice(qualified, at + 1, str.len(qualified))
+
+// The prefix of a qualified name, or the empty string.
+fn prefix_part(qualified: Str) -> Str
+    match str.index(qualified, ":")
+        None     => ""
+        Some(at) => str.slice(qualified, 0, at)
+
+// The first byte of a source that is not whitespace, or `-1` for one
+// that holds nothing else.  A JSON Feed is recognised by it: JSON's
+// opening brace is the one root marker XML cannot also have.
+fn first_byte(text: Str) -> ?Int
+    var at = 0
+    while at < str.len(text)
+        let b = str.byte_at_or(text, at, 0)
+        if not is_space_byte(b)
+            return Some(b)
+        at = at + 1
+    None
+
+// Whether a byte is one of XML's four whitespace characters.  Spelled
+// as numbers because a byte is what the scanner answers with.
+fn is_space_byte(b: Int) -> Bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r'
+
+// Whether an `<rss version=…>` names a version this package reads: 2.0,
+// the 0.91 to 0.94 the README calls a subset of it, or none at all,
+// which in practice is an RSS document with the version left off.
+fn version_readable(version: Str) -> Bool
+    if version == "" or version == "2.0"
+        return true
+    version == "0.91" or version == "0.92" or version == "0.93" or version == "0.94"
+
+// The refusal a root element earns by its name and namespace, or
+// nothing.  RSS 1.0's items are siblings of the channel rather than
+// children of it, and Atom 0.3 has three dates where 1.0 has two, so
+// neither can be read as the format it resembles.
+fn refused_root(local: Str, ns: Str) -> ?rsserror.RssFaultKind
+    if local == "RDF" and ns == "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        return Some(RssRdfRefused)
+    if local == "feed" and ns == ns_atom_draft()
+        return Some(RssAtomDraftRefused)
+    None
+
+// ── the walk's own state ─────────────────────────────────────────────
+
+// The feed being built and the notes filed so far.  A dozen element
+// readers fill it, so the two are one value those readers share rather
+// than a value threaded through every signature they have.
+struct Head
+    var feed: rssfeed.RssFeed
+    var notes: [rsserror.RssNote]
+    // Which serialisation is being read, which decides how an entry
+    // element is walked.
+    var format: rssfeed.RssFormat
+    // The entry elements' node indices, held rather than built: a
+    // stream never builds them, and a whole read builds them once the
+    // feed's own fields are in.
+    var items: [Int]
+    // The fields that have no `with_` builder on a feed.
+    var published: ?rssfeed.RssStamp
+    var icon: Str
+    var logo: Str
+    var rights: ?rssfeed.RssText
+    var ttl_minutes: Int
+    var next_url: Str
+    var contributors: [rssfeed.RssPerson]
+    // What the entries inherit from the head: the namespace the
+    // document's own elements are in, the base a relative reference
+    // resolves against, and the language.
+    var own_ns: Str
+    var base: Str
+    var lang: Str
+
+// One entry being built and the notes filed for it.
+struct Item
+    var entry: rssfeed.RssEntry
+    var notes: [rsserror.RssNote]
+    // The fields an entry has no builder for.
+    var rights: ?rssfeed.RssText
+    var source_id: Str
+    var contributors: [rssfeed.RssPerson]
+    // The short text and the full one: RSS's `description` is the
+    // summary beside a `content:encoded` and the full text without
+    // one, which is a decision only the end of the item can make.
+    var described: ?rssfeed.RssText
+    var body: ?rssfeed.RssText
+
+// An empty head carrying the notes a read already has, which is the
+// one about a declared encoding.
+fn new_head(notes: [rsserror.RssNote]) -> Head
+    Head {
+        feed: rssfeed.empty_feed(),
+        notes: notes[:],
+        format: RssFormatUnknown,
+        items: [],
+        published: None,
+        icon: "",
+        logo: "",
+        rights: None,
+        ttl_minutes: 0,
+        next_url: "",
+        contributors: [],
+        own_ns: "",
+        base: "",
+        lang: "" }
+
+// An empty entry.
+fn new_item() -> Item
+    Item {
+        entry: rssfeed.empty_entry(),
+        notes: [],
+        rights: None,
+        source_id: "",
+        contributors: [],
+        described: None,
+        body: None }
+
+// The entry with its two texts where they belong: a `description`
+// beside a `content:encoded` is the summary, and alone it is the full
+// text.  Both doors place them here, so a feed read whole and one read
+// an entry at a time agree.
+fn texts_placed(e: rssfeed.RssEntry, described: ?rssfeed.RssText,
+                body: ?rssfeed.RssText) -> rssfeed.RssEntry
+    match body
+        Some(full) =>
+            let held = rssfeed.entry_with_content(e, full)
+            match described
+                Some(short) => rssfeed.entry_with_summary(held, short)
+                None        => held
+        None       =>
+            match described
+                Some(short) => rssfeed.entry_with_content(e, short)
+                None        => e
+
+// The feed out of a walk: the fields a builder set, plus the ones no
+// builder sets, which is why the value is written whole.
+fn finish_head(h: Head) -> rssfeed.RssFeed
+    RssFeed {
+        id: h.feed.id,
+        title: h.feed.title,
+        subtitle: h.feed.subtitle,
+        links: h.feed.links,
+        authors: h.feed.authors,
+        contributors: h.contributors,
+        categories: h.feed.categories,
+        updated: h.feed.updated,
+        published: h.published,
+        generator: h.feed.generator,
+        icon: h.icon,
+        logo: h.logo,
+        rights: h.rights,
+        language: h.feed.language,
+        ttl_minutes: h.ttl_minutes,
+        next_url: h.next_url,
+        expired: h.feed.expired,
+        entries: h.feed.entries }
+
+// The entry out of a walk, with the same treatment.
+fn finish_item(it: Item) -> rssfeed.RssEntry
+    let own = RssEntry {
+        id: it.entry.id,
+        id_is_permalink: it.entry.id_is_permalink,
+        title: it.entry.title,
+        links: it.entry.links,
+        summary: it.entry.summary,
+        content: it.entry.content,
+        authors: it.entry.authors,
+        contributors: it.contributors,
+        categories: it.entry.categories,
+        published: it.entry.published,
+        updated: it.entry.updated,
+        enclosures: it.entry.enclosures,
+        rights: it.rights,
+        source_id: it.source_id,
+        url: it.entry.url,
+        external_url: it.entry.external_url,
+        image: it.entry.image,
+        banner_image: it.entry.banner_image,
+        lang: it.entry.lang }
+    texts_placed(own, it.described, it.body)
+
+// ── the document ─────────────────────────────────────────────────────
+
+// Where the XML declaration's bytes are, or `None` when the document
+// has none.  Only the document's first construct
+// counts, and `<?xml-stylesheet` is a processing instruction rather
+// than a declaration.
+fn declaration_span(source: Str) -> ?(Int, Int)
+    if not str.starts_with(source, "<?xml")
+        return None
+    if not is_space_byte(str.byte_at_or(source, 5, 0)) and str.byte_at_or(source, 5, 0) != '?'
+        return None
+    match str.index(source, "?>")
+        None      => None
+        Some(end) => Some((0, end + 2))
+
+// The source with its XML declaration blanked to spaces.  xml-nv stops
+// the whole scan at a declaration naming an encoding it cannot
+// transcode, and a feed declaring ISO-8859-1 is one a reader has to
+// read anyway; spaces leave every other offset where it was, so the
+// notes still name the right bytes.
+fn masked_source(source: Str) -> Str
+    let Some((from, to)) = declaration_span(source) else
+        return source
+    str.slice(source, 0, from) + str.repeat(" ", to - from)
+        + str.slice(source, to, str.len(source))
+
+// The value between the quotes of the `="…"` at or after `i`, or the
+// empty string.  A declaration is not a tag and shares no syntax with
+// one, so its pseudo-attributes are read from its own text by name.
+fn quoted_after(text: Str, i: Int) -> Str
+    var at = i
+    while at < str.len(text) and str.byte_at_or(text, at, 0) != '='
+        at = at + 1
+    var open = at + 1
+    while open < str.len(text) and is_space_byte(str.byte_at_or(text, open, 0))
+        open = open + 1
+    if open >= str.len(text)
+        return ""
+    let quote = str.byte_at_or(text, open, 0)
+    if quote != '"' and quote != '\''
+        return ""
+    var end = open + 1
+    while end < str.len(text) and str.byte_at_or(text, end, 0) != quote
+        end = end + 1
+    str.slice(text, open + 1, end)
+
+// The encoding the XML declaration names, or the empty string.  Read
+// from the declaration's own text rather than through the scanner,
+// which will not scan past an encoding it cannot apply.
+fn declared_encoding(source: Str) -> Str
+    let Some((from, to)) = declaration_span(source) else
+        return ""
+    let decl = str.slice(source, from, to)
+    match str.index(decl, "encoding")
+        None     => ""
+        Some(at) => quoted_after(decl, at + 8)
+
+// Whether an encoding name is UTF-8's.  A `Str` is UTF-8 whatever the
+// document says, so every other name is one this package did not apply.
+fn utf8_named(name: Str) -> Bool
+    let lowered = str.lower(str.trim(name))
+    lowered == "utf-8" or lowered == "utf8"
+
+// The notes a declared encoding earns: one, when it names anything
+// other than UTF-8, at the declaration's own byte.
+fn encoding_notes(declared: Str) -> [rsserror.RssNote]
+    if declared == "" or utf8_named(declared)
+        return []
+    [rsserror.note(RssNoteEncodingIgnored, 0, 0 - 1, declared)]
+
+// The root element as the scanner meets it: its qualified name as
+// written, its start tag's attributes, and a scanner just past that
+// tag.  The name is empty for a source whose first event is not a start
+// tag, which is a document xml-nv refuses for reasons of its own.
+fn root_tag(source: Str,
+            limits: xmlparse.XmlLimits) -> (Str, [xmlparse.XmlAttr], xmlparse.XmlScanner)
+    var here = xmlparse.scanner_with(source, limits)
+    for _ in 0..str.len(source)
+        match xmlparse.next_event(here)
+            Err(_)   =>
+                break
+            Ok(step) =>
+                here = step.scanner
+                match step.event.kind
+                    XmlStartTag(name, attrs) =>
+                        return (xmlparse.text_at(step.scanner, name), attrs[:], step.scanner)
+                    XmlEmptyTag(name, attrs) =>
+                        return (xmlparse.text_at(step.scanner, name), attrs[:], step.scanner)
+                    XmlEof                   =>
+                        // cov: skip — the scan starts at byte zero, so a tag comes before the end
+                        break
+                    _                        => ()
+    ("", [], here)
+
+// An attribute value with its references expanded, or as written when
+// it holds one XML does not define.
+fn decode_value(sc: xmlparse.XmlScanner, r: xmlparse.XmlRange) -> Str
+    match xmlparse.decode_attr(sc, r)
+        Ok(text) => text
+        // cov: skip — xml-nv refuses a bad reference before an attribute value is decoded
+        Err(_)   => xmlparse.text_at(sc, r)
+
+// The value of a start tag's attribute, or the empty string.  For the
+// two questions asked before there is a tree to ask: an `<rss>`
+// element's version and the declaration that binds its prefix.
+fn tag_attr(sc: xmlparse.XmlScanner, attrs: [xmlparse.XmlAttr], name: Str) -> Str
+    for a in attrs
+        if xmlparse.text_at(sc, a.name) == name
+            return decode_value(sc, a.value)
+    ""
+
+// The URI a start tag binds a prefix to, or the empty string.  A root
+// element declares its own prefixes, which is the only place a prefix
+// is asked about before there is a tree.
+fn bound_ns(sc: xmlparse.XmlScanner, attrs: [xmlparse.XmlAttr], prefix: Str) -> Str
+    if prefix == ""
+        return tag_attr(sc, attrs, "xmlns")
+    tag_attr(sc, attrs, "xmlns:" + prefix)
+
+// The root element's local name and namespace URI, or two empty strings
+// for a source with no element.  `sniff` and `stream` ask this, because
+// the answer is what decides whether to build a tree at all.
+fn root_name(source: Str) -> (Str, Str)
+    let (tag, attrs, sc) = root_tag(source, xmlparse.default_limits())
+    if tag == ""
+        return ("", "")
+    (local_part(tag), bound_ns(sc, attrs, prefix_part(tag)))
+
+// The whole source a tree was built from, which the document node's
+// span covers.  A tree hands over no bytes, and the encoding a
+// declaration named is something `read_xml` still has to answer.
+fn whole_source(doc: xmltree.XmlDocument) -> Str
+    match xmltree.node(doc, 0)
+        // cov: skip — every caller holds a tree a read built, so its document node is there
+        None    => ""
+        Some(n) => xmltree.slice(doc, n.span)
+
+// The scanner bounds a read runs under.  The depth is the one the
+// options state; the rest are xml-nv's defaults, because how many
+// attributes a start tag may hold is not this package's business.
+fn limits_of(o: RssOptions) -> xmlparse.XmlLimits
+    let base = xmlparse.default_limits()
+    XmlLimits {
+        max_depth: o.max_depth,
+        max_attributes: base.max_attributes,
+        max_name_length: base.max_name_length }
+
+// One XML issue as the fault that ends a read, with the XML fault
+// carried whole so the caller is told where and what.
+fn not_xml(issue: xmltree.XmlIssue) -> rsserror.RssFault
+    rsserror.fault(RssNotXml(xmlerror.fault(issue.kind, issue.at, issue.at)), issue.at, 0 - 1)
+
+// The first issue that ends a read, as a fault, or nothing.  Nesting
+// past the depth bound answers `RssTooDeep`; a document that ended
+// inside an element answers `RssNotXml` even though xml-nv recovers
+// from one, because half a feed is not a feed; and every other fault
+// XML does not recover from answers `RssNotXml` too.
+fn fatal_issue(doc: xmltree.XmlDocument, depth_limit: Int) -> ?rsserror.RssFault
+    for issue in xmltree.issues_of(doc)
+        match issue.kind
+            XmlLimitExceeded =>
+                return Some(rsserror.fault(RssTooDeep(depth_limit), issue.at, 0 - 1))
+            XmlUnexpectedEnd =>
+                return Some(not_xml(issue))
+            _                =>
+                if not xmlerror.is_recoverable(issue.kind)
+                    return Some(not_xml(issue))
+    None
+
+// The tree a read walks, with everything that is not a tolerance
+// question turned into an error.
+fn doc_of(source: Str, o: RssOptions) -> Result<xmltree.XmlDocument, rsserror.RssFault>
+    let doc = xmltree.build_with(source, limits_of(o))
+    match fatal_issue(doc, o.max_depth)
+        Some(f) => Err(f)
+        None    => Ok(doc)
+
+// ── elements and text ────────────────────────────────────────────────
+
+// Where an element begins in the source, which is the offset a note
+// about it carries.
+fn at_of(doc: xmltree.XmlDocument, node: Int) -> Int
+    match xmltree.node(doc, node)
+        // cov: skip — every call names a node the walk has just answered
+        None    => 0
+        Some(n) => n.span.start
+
+// The first child element with this local name, whatever namespace it
+// is in.  For the constructs whose children inherit one — an Atom
+// person's `name`, an RSS `image`'s `url` — where asking for the
+// namespace again would ask the same question twice.
+fn find_named(doc: xmltree.XmlDocument, parent: Int, local: Str) -> ?Int
+    for child in xmltree.element_children(doc, parent)
+        if xmltree.local_of(doc, child) == local
+            return Some(child)
+    None
+
+// Whether XML 1.0 section 4.6 defines an entity by this name.  Its five
+// predefined entities are the whole list, and a `#` begins a character
+// reference rather than a name.
+fn name_defined(name: Str) -> Bool
+    if name == "amp" or name == "lt" or name == "gt" or name == "quot" or name == "apos"
+        return true
+    str.starts_with(name, "#")
+
+// The name inside the `&name;` reference at `i` when XML defines no
+// entity for it, or the empty string.
+fn undefined_reference(text: Str, i: Int) -> Str
+    let Some(end) = str.index_from(text, ";", i + 1) else
+        return ""
+    let name = str.slice(text, i + 1, end)
+    if name_defined(name)
+        return ""
+    name
+
+// The names in a run of character data that XML defines no entity for,
+// in the order they appear and without repeats.
+fn entity_names(text: Str) -> [Str]
+    var out: [Str] = []
+    var at = 0
+    while at < str.len(text)
+        match str.index_from(text, "&", at)
+            None    =>
+                at = str.len(text)
+            Some(i) =>
+                let found = undefined_reference(text, i)
+                if found != "" and not list.contains(out, found)
+                    list.push(out, found)
+                at = i + 1
+    out
+
+// A note for every `&name;` in character data that XML defines no
+// entity for.  XML's own five are expanded by the decoder and a `&#…;`
+// is a character reference; anything else is left as written, because
+// the other 2 231 named references are html-nv's table.
+fn undeclared_in(doc: xmltree.XmlDocument, node: Int, raw: Str, entry: Int) -> [rsserror.RssNote]
+    var out: [rsserror.RssNote] = []
+    for name in entity_names(raw)
+        list.push(out, rsserror.note(RssNoteUndeclaredEntity, at_of(doc, node), entry,
+                                     "&" + name + ";"))
+    out
+
+// An element's text, trimmed, with the notes a lenient read files for
+// the references in it that XML does not define.
+fn element_text(doc: xmltree.XmlDocument, node: Int, entry: Int) -> (Str, [rsserror.RssNote])
+    let raw = xmltree.inner_text(doc, node)
+    (str.trim(raw), undeclared_in(doc, node, raw, entry))
+
+// A `xml:base` joined to the base in effect, or kept as written when it
+// does not join.  RFC 3986 section 5.1 is what a nested `xml:base`
+// means, and a base that is not an absolute URL is the one thing
+// `url-nv` refuses.
+fn joined_base(declared: Str, outer: Str) -> Str
+    match href.join(outer, declared)
+        Ok(joined) => joined
+        Err(_)     => declared
+
+// The `xml:base` an element establishes, resolved against the base in
+// effect, or the outer base when the element declares none.
+fn element_base(doc: xmltree.XmlDocument, node: Int, outer: Str) -> Str
+    let declared = xmltree.attr_ns(doc, node, ns_xml(), "base") ?? ""
+    if declared == ""
+        return outer
+    joined_base(declared, outer)
+
+// The `xml:lang` an element establishes, or the one in effect.  A
+// language is inherited rather than resolved, so the nearest one wins.
+fn element_lang(doc: xmltree.XmlDocument, node: Int, outer: Str) -> Str
+    let declared = xmltree.attr_ns(doc, node, ns_xml(), "lang") ?? ""
+    if declared == ""
+        return outer
+    declared
+
+// The text of a named child element, or the empty string.  For the
+// children whose namespace is their parent's — an Atom person's `name`,
+// an RSS `image`'s `url`.
+fn child_text(doc: xmltree.XmlDocument, node: Int, local: Str) -> Str
+    match find_named(doc, node, local)
+        None    => ""
+        Some(c) => str.trim(xmltree.inner_text(doc, c))
+
+// Text with xml-nv's character-data escapes, which are three rules and
+// not the one attribute rule below.
+fn escaped_markup(text: Str) -> Str
+    bytes.to_str(bytes.from_byte_list(xmlwrite.write_text([], text)))
+
+// And the attribute rule.
+fn escaped_quoted(value: Str) -> Str
+    bytes.to_str(bytes.from_byte_list(xmlwrite.write_attr_value([], value, 34)))
+
+// An element's attributes as written, each value escaped for the double
+// quote it is written back in.  Namespace declarations are kept: a tree
+// that says `atom:link` has to say which `atom` means.
+fn markup_attrs(doc: xmltree.XmlDocument, index: Int) -> Str
+    let sc = xmlparse.scanner(whole_source(doc))
+    var out = ""
+    for a in xmltree.attrs_of(doc, index)
+        let name = xmltree.slice(doc, a.name.qualified)
+        out = out + " " + name + "=\"" + escaped_quoted(decode_value(sc, a.value)) + "\""
+    out
+
+// One node back as markup, which is what `RssTextXhtml` holds: a tree
+// the reader met, written out again for whoever puts it in a document.
+fn markup_of(doc: xmltree.XmlDocument, index: Int) -> Str
+    match xmltree.node(doc, index)
+        // cov: skip — the index comes from a parent's child list, so the node is there
+        None    => ""
+        Some(n) =>
+            match n.kind
+                XmlElementNode(_, _)    =>
+                    let tag = xmltree.tag_of(doc, index)
+                    let held = markup_attrs(doc, index)
+                    if n.self_closed
+                        "<${tag}${held}/>"
+                    else
+                        "<${tag}${held}>${markup_children(doc, index)}</${tag}>"
+                XmlTextNode(_, _)       => escaped_markup(xmltree.text_of(doc, index))
+                XmlCDataNode(_)         => escaped_markup(xmltree.text_of(doc, index))
+                XmlCommentNode(r)       => "<!--${xmltree.slice(doc, r)}-->"
+                XmlPiNode(target, data) =>
+                    let name = xmltree.slice(doc, target)
+                    let rest = xmltree.slice(doc, data)
+                    if rest == ""
+                        "<?${name}?>"
+                    else
+                        "<?${name} ${rest}?>"
+                // cov: skip — every node kind an element's child can be is listed above
+                _                       => ""
+
+// The children of a node, each one back as markup.  `markup_of` and
+// this are mutually recursive, so one of them is a forward reference
+// and this is the one.
+fn markup_children(doc: xmltree.XmlDocument, index: Int) -> Str
+    var out = ""
+    for child in xmltree.children(doc, index)
+        out = out + markup_of(doc, child)
+    out
+
+// The children of an Atom `type="xhtml"` construct's wrapper `div`,
+// back as markup, or nothing when there is no `div` where RFC 4287
+// section 3.1 requires one.  The wrapper is not content, which is why
+// its children are serialised rather than its text.
+fn xhtml_body(doc: xmltree.XmlDocument, node: Int) -> ?Str
+    match find_named(doc, node, "div")
+        None    => None
+        Some(w) => Some(markup_children(doc, w))
+
+// Whether an Atom `type` names live markup, which is the one kind that
+// arrives as elements and has to be serialised back out.
+fn atom_xhtml(kind: Str) -> Bool
+    kind == "xhtml" or kind == "application/xhtml+xml"
+
+// Whether it names escaped markup.
+fn atom_html(kind: Str) -> Bool
+    kind == "html" or kind == "text/html"
+
+// An Atom text construct: the `type` attribute picks characters from
+// escaped markup from live markup, and RFC 4287 section 3.1's default
+// for an absent one is characters.
+fn atom_text(doc: xmltree.XmlDocument, node: Int, base: Str, lang: Str,
+             entry: Int) -> (rssfeed.RssText, [rsserror.RssNote])
+    let kind = xmltree.attr(doc, node, "type") ?? ""
+    let raw = xmltree.inner_text(doc, node)
+    let notes = undeclared_in(doc, node, raw, entry)
+    let own_base = element_base(doc, node, base)
+    let own_lang = element_lang(doc, node, lang)
+    if atom_xhtml(kind)
+        let body = xhtml_body(doc, node) ?? markup_children(doc, node)
+        return (rssfeed.text_in(body, RssTextXhtml, own_base, own_lang), notes)
+    if atom_html(kind)
+        return (rssfeed.text_in(str.trim(raw), RssTextHtml, own_base, own_lang), notes)
+    (rssfeed.text_in(str.trim(raw), RssTextPlain, own_base, own_lang), notes)
+
+// ── references and dates ─────────────────────────────────────────────
+
+// Whether a reference is relative, which is the question RFC 3986
+// section 5.2 branches on: a reference that writes its own scheme is
+// absolute, and joining one to a base leaves it alone.
+fn is_relative(reference: Str) -> Bool
+    not uri.parse_ref(reference).has_scheme()
+
+// A reference out of a feed, with the note that says what happened to
+// it: a relative one is joined to the base in effect and files
+// `RssNoteRelativeUrl`, and with no base to join it to it is kept as
+// written and files `RssNoteUnresolvedUrl`.  An absolute reference is
+// nothing to report, which is the common case.
+fn resolved(reference: Str, base: Str, entry: Int, at: Int,
+            o: RssOptions) -> (Str, [rsserror.RssNote])
+    if reference == "" or not is_relative(reference) or not o.resolve_relative
+        return (reference, [])
+    if base == ""
+        return (reference, [rsserror.note(RssNoteUnresolvedUrl, at, entry, reference)])
+    match href.join(base, reference)
+        Err(_)     => (reference, [rsserror.note(RssNoteUnresolvedUrl, at, entry, reference)])
+        Ok(joined) => (joined, [rsserror.note(RssNoteRelativeUrl, at, entry, reference)])
+
+// Whether one of `rssdate`'s shapes is the one a format specifies:
+// index 0 is RFC 3339, and 1 and 2 are RFC 822 with four digits and
+// with two.
+fn shape_ok(shape: Int, wanted: Int) -> Bool
+    if wanted == 0
+        return shape == 0
+    shape == 1 or shape == 2
+
+// Whether a date's last word is an alphabetic zone outside the ones
+// RFC 822 section 5.2 and RFC 2822 section 4.3 define, which was read
+// as `+0000`.  The two rules are one question for a reader: the word is
+// letters rather than a number or a stamp, and `rssdate` has no offset
+// for it.
+fn unknown_zone(text: Str) -> Bool
+    let words = str.split(str.trim(text), " ")
+    if list.len(words) == 0
+        // cov: skip — called only for a date that read, whose words are not empty
+        return false
+    let last = words[list.len(words) - 1]
+    var letters = str.len(last) > 0
+    var at = 0
+    while at < str.len(last)
+        let b = str.byte_at_or(last, at, 0)
+        if not (b >= 'A' and b <= 'Z') and not (b >= 'a' and b <= 'z')
+            letters = false
+        at = at + 1
+    if not letters
+        return false
+    match rssdate.zone_offset(last)
+        Some(_) => false
+        None    => true
+
+// The notes a date that did read earns: a shape other than the one the
+// element specifies, a two-digit year widened under RFC 2822 section
+// 4.3, and an alphabetic zone read as `+0000`.  All three are somebody's
+// guess and all three are recorded.
+fn date_notes(text: Str, shape: ?Int, wanted: Int, at: Int, entry: Int) -> [rsserror.RssNote]
+    var out: [rsserror.RssNote] = []
+    match shape
+        Some(known) =>
+            if not shape_ok(known, wanted)
+                list.push(out, rsserror.note(RssNoteDateWrongFormat, at, entry, text))
+            if known == 2
+                list.push(out, rsserror.note(RssNoteTwoDigitYear, at, entry, text))
+        // cov: skip — the date read, so `parse_any` found a shape for it, and `shape_of` finds the same one
+        None        => ()
+    if unknown_zone(text)
+        list.push(out, rsserror.note(RssNoteUnknownTimezone, at, entry, text))
+    out
+
+// A date string as a stamp, with the notes a lenient read files: one
+// that reads in no shape at all is dropped and noted with its text, and
+// the rest are in `date_notes`.  `wanted` is 0 for RFC 3339, which Atom
+// and JSON Feed specify, and 1 for RFC 822, which RSS does.  The notes
+// go on the end of the caller's list rather than in an answer beside
+// the stamp.
+fn stamp_of(text: Str, at: Int, entry: Int, wanted: Int,
+            var notes: [rsserror.RssNote]) -> ?rssfeed.RssStamp
+    if text == ""
+        return None
+    match rssdate.parse_any(text)
+        Err(_) =>
+            list.push(notes, rsserror.note(RssNoteBadDate, at, entry, text))
+            None
+        Ok(st) =>
+            let shape = rssdate.shape_of(text)
+            list.append(notes, date_notes(text, shape, wanted, at, entry))
+            Some(st)
+
+// The stamp of a date element, with the notes about it appended to
+// `notes`, which is one call rather than two at every date element in a
+// feed.
+fn element_stamp(doc: xmltree.XmlDocument, node: Int, entry: Int, wanted: Int,
+                 var notes: [rsserror.RssNote]) -> ?rssfeed.RssStamp
+    let at = at_of(doc, node)
+    let (text, more) = element_text(doc, node, entry)
+    list.append(notes, more)
+    stamp_of(text, at, entry, wanted, var notes)
+
+// The entry with a date set when the date read at all.
+fn entry_dated(e: rssfeed.RssEntry, when: ?rssfeed.RssStamp, updated: Bool) -> rssfeed.RssEntry
+    match when
+        None    => e
+        Some(s) =>
+            if updated
+                return rssfeed.entry_with_updated(e, s)
+            rssfeed.entry_with_published(e, s)
+
+// The head with a date set when the date read at all.  A channel's
+// `pubDate` is its publication and its `lastBuildDate` its update.
+fn head_dated(var h: Head, when: ?rssfeed.RssStamp, updated: Bool)
+    match when
+        None    => ()
+        Some(s) =>
+            if updated
+                h.feed = rssfeed.with_updated(h.feed, s)
+            else
+                h.published = Some(s)
+
+// ── what a read does about a fault ───────────────────────────────────
+
+// A list of notes through the tolerance policy: a strict read turns the
+// first note whose kind `rsserror.stops_strict` answers true for into a
+// fault carrying that note whole, and a lenient one answers the list.
+// This is the one place the policy lives.
+fn gate(notes: [rsserror.RssNote], o: RssOptions) -> Result<[rsserror.RssNote], rsserror.RssFault>
+    if o.tolerance != RssStrict
+        return Ok(notes[:])
+    for n in notes
+        if rsserror.stops_strict(n.kind)
+            return Err(rsserror.fault(RssStrictNote(n), n.at, n.entry))
+    Ok(notes[:])
+
+// Two entries with one id: both are kept in the order they arrived and
+// the second files the note, because which of the two wins is the
+// consumer's question rather than a reader's.
+fn duplicates(entries: [rssfeed.RssEntry]) -> [rsserror.RssNote]
+    var out: [rsserror.RssNote] = []
+    var seen: [Str] = []
+    var index = 0
+    for e in entries
+        if e.id != "" and list.contains(seen, e.id)
+            list.push(out, rsserror.note(RssNoteDuplicateId, 0, index, e.id))
+        list.push(seen, e.id)
+        index = index + 1
+    out
+
+// A note that a required element was missing, which an empty value
+// stands in for.  `entry` is the entry the element belonged to, or
+// `-1` for the feed's own.
+fn missing(at: Int, entry: Int, detail: Str) -> rsserror.RssNote
+    rsserror.note(RssNoteMissingRequired, at, entry, detail)
+
+// Whether an optional stamp is set, which is how "required" reads for a
+// field an empty value stands in for.
+fn has_stamp(when: ?rssfeed.RssStamp) -> Bool
+    match when
+        None    => false
+        Some(_) => true
+
+// The elements RSS 2.0 requires of a channel and a lenient read stands
+// in for with an empty value: a title, a link and a description.  The
+// notes come after the entries', so a strict read refuses over the
+// first thing about an entry rather than over a feed-level field.
+fn rss_required(f: rssfeed.RssFeed, at: Int) -> [rsserror.RssNote]
+    var out: [rsserror.RssNote] = []
+    if f.title.text == ""
+        list.push(out, missing(at, 0 - 1, "title"))
+    if rssfeed.site_url(f) == ""
+        list.push(out, missing(at, 0 - 1, "link"))
+    match f.subtitle
+        None    => list.push(out, missing(at, 0 - 1, "description"))
+        Some(_) => ()
+    out
+
+// The same for Atom: `atom:id`, `atom:title` and `atom:updated` are what
+// RFC 4287 section 4.1.1 requires of a feed.
+fn atom_required(f: rssfeed.RssFeed, at: Int) -> [rsserror.RssNote]
+    var out: [rsserror.RssNote] = []
+    if f.id == ""
+        list.push(out, missing(at, 0 - 1, "id"))
+    if f.title.text == ""
+        list.push(out, missing(at, 0 - 1, "title"))
+    if not has_stamp(f.updated)
+        list.push(out, missing(at, 0 - 1, "updated"))
+    out
+
+// A note for an RSS element in a namespace, which RSS 2.0 does not use:
+// a document whose root declares one is another vocabulary written in
+// RSS's shape, and reading it as RSS is a guess the note records.
+fn namespace_note(doc: xmltree.XmlDocument, node: Int, entry: Int) -> [rsserror.RssNote]
+    let ns = xmltree.namespace_of(doc, node) ?? ""
+    if ns == ""
+        return []
+    [rsserror.note(RssNoteMismatchedNamespace, at_of(doc, node), entry, ns)]
+
+// Whether an element's namespace is one an RSS read takes.  RSS has no
+// namespace of its own, so anything unprefixed, anything in the one the
+// document declared, and the extensions rule 10 lists are read;
+// everything else arrived on a prefix and is another vocabulary's
+// element with a name this package also uses.
+fn readable_in_rss(ns: Str, own_ns: Str, o: RssOptions) -> Bool
+    if ns == "" or ns == own_ns
+        return true
+    if not o.read_extensions
+        return false
+    ns == ns_dc() or ns == ns_content() or ns == ns_atom()
+
+// Whether it is one an Atom read takes.  Atom 1.0's namespace is the
+// one the root was checked in, nothing at all is a feed whose children
+// were written without the default declaration, and Atom 0.3's is read
+// with the note that says the guess was made.
+fn readable_in_atom(ns: Str) -> Bool
+    ns == "" or ns == ns_atom() or ns == ns_atom_draft()
+
+// The relation an Atom link has, with RFC 4287 section 4.2.7.2's
+// default filled in: a link that writes no `rel` is the alternate, and
+// leaving it empty would leave `site_url` answering nothing for most
+// Atom feeds.
+fn atom_rel(declared: ?Str) -> Str
+    let rel = declared ?? ""
+    if rel == ""
+        return "alternate"
+    rel
+
+// An Atom `contributor` appended to a list of people.  Written as a
+// call because an element chain that ends in a note push does not
+// resolve its own value when an arm pushes a second list type.
+fn add_contributor(var people: [rssfeed.RssPerson], who: rssfeed.RssPerson)
+    list.push(people, who)
+
+// An Atom person construct: RFC 4287 section 3.2's three child
+// elements, each of them optional.
+fn atom_person(doc: xmltree.XmlDocument, node: Int) -> rssfeed.RssPerson
+    rssfeed.person(child_text(doc, node, "name"), child_text(doc, node, "email"),
+                   child_text(doc, node, "uri"))
+
+// An Atom link: an empty element carrying everything in attributes,
+// with its `href` resolved and its `rel` defaulted.
+fn atom_link(doc: xmltree.XmlDocument, node: Int, base: Str, entry: Int,
+             o: RssOptions) -> (rssfeed.RssLink, [rsserror.RssNote])
+    let at = at_of(doc, node)
+    let (target, notes) = resolved(xmltree.attr(doc, node, "href") ?? "", base, entry, at, o)
+    let length = str.to_int(xmltree.attr(doc, node, "length") ?? "") ?? 0
+    (rssfeed.link_full(target, atom_rel(xmltree.attr(doc, node, "rel")),
+                       xmltree.attr(doc, node, "type") ?? "",
+                       xmltree.attr(doc, node, "title") ?? "",
+                       xmltree.attr(doc, node, "hreflang") ?? "", length),
+                       notes)
+
+// RSS's `<author>` and `<managingEditor>`: an address with an optional
+// parenthesised name after it — `ada@example.com (Ada Lovelace)` — and
+// a text with no parentheses that is an address when it holds an `@`
+// and a name otherwise.  The boolean says whether the split happened,
+// which is what earns `RssNoteAuthorSplit`.
+fn rss_person(text: Str) -> (rssfeed.RssPerson, Bool)
+    if let Some(from) = str.index(text, "(")
+        if let Some(to) = str.index(text, ")")
+            if to > from
+                return (rssfeed.person(str.trim(str.slice(text, from + 1, to)),
+                                       str.trim(str.slice(text, 0, from)), ""),
+                                       true)
+    if str.contains(text, "@")
+        return (rssfeed.person("", text, ""), false)
+    (rssfeed.person(text, "", ""), false)
+
+// A feed's link, with RFC 4287's `rel="next"` also landing in the one
+// field a paginated feed's older page is asked for by.
+fn head_with_link(var h: Head, l: rssfeed.RssLink)
+    h.feed = rssfeed.push_link(h.feed, l)
+    if l.rel == "next" and h.next_url == ""
+        h.next_url = l.href
+
+// Where the first entry that was not built begins, which is the offset
+// the truncation note carries, or 0 for a read that built every one.
+fn truncated_at(doc: xmltree.XmlDocument, items: [Int], built: Int) -> Int
+    match list.nth(items, built)
+        // cov: skip — called only past the ceiling, so the index names an item left out
+        None    => 0
+        Some(n) => at_of(doc, n)
+
+// ── reading RSS 2.0 ──────────────────────────────────────────────────
+
+// An element's text as a URL: its content read with the entity notes,
+// resolved against the base in effect, with both note lists together.
+fn element_url(doc: xmltree.XmlDocument, node: Int, base: Str, entry: Int,
+               o: RssOptions) -> (Str, [rsserror.RssNote])
+    let (text, undeclared) = element_text(doc, node, entry)
+    let (target, more) = resolved(text, base, entry, at_of(doc, node), o)
+    var out = list.clone(undeclared)
+    list.append(out, more)
+    (target, out)
+
+// The same out of an attribute, for the elements that carry their URL
+// in one: `<source url=…>`, `<enclosure url=…>`.
+fn attr_url(doc: xmltree.XmlDocument, node: Int, name: Str, base: Str, entry: Int,
+            o: RssOptions) -> (Str, [rsserror.RssNote])
+    resolved(xmltree.attr(doc, node, name) ?? "", base, entry, at_of(doc, node), o)
+
+// A channel and its children, filling `h`.  The channel's own `xml:base`
+// and `xml:lang` are what its items inherit, so they are kept on the
+// head as well as passed down.
+fn rss_channel(var h: Head, doc: xmltree.XmlDocument, node: Int, own_ns: Str, base: Str, lang: Str,
+               o: RssOptions)
+    let own_base = element_base(doc, node, base)
+    let own_lang = element_lang(doc, node, lang)
+    h.base = own_base
+    h.lang = own_lang
+    for child in xmltree.element_children(doc, node)
+        rss_channel_child(var h, doc, child, own_ns, own_base, own_lang, o)
+
+// One child of a channel.  A name in the document's own namespace is
+// RSS's; a name in another is either one of the extensions rule 10
+// lists or an element to skip with a note.
+fn rss_channel_child(var h: Head, doc: xmltree.XmlDocument, node: Int, own_ns: Str, base: Str,
+                     lang: Str, o: RssOptions)
+    let local = xmltree.local_of(doc, node)
+    let ns = xmltree.namespace_of(doc, node) ?? ""
+    let at = at_of(doc, node)
+    if not readable_in_rss(ns, own_ns, o)
+        list.push(h.notes, rsserror.note(RssNoteUnknownElement, at, 0 - 1,
+                                         xmltree.tag_of(doc, node)))
+        return
+    match local
+        "item"                         => list.push(h.items, node)
+        "link" if ns == ns_atom()      =>
+            let (l, more) = atom_link(doc, node, base, 0 - 1, o)
+            list.append(h.notes, more)
+            head_with_link(var h, l)
+        "link"                         => channel_link(var h, doc, node, base, o)
+        "title"                        =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_title(h.feed, rssfeed.text_in(text, RssTextPlain, base, lang))
+        "description"                  =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            list.push(h.notes, rsserror.note(RssNoteContentTypeGuessed, at, 0 - 1, ""))
+            h.feed = rssfeed.with_subtitle(h.feed, rssfeed.text_in(text, RssTextHtml, base, lang))
+        "pubDate"                      =>
+            let st = element_stamp(doc, node, 0 - 1, 1, var h.notes)
+            head_dated(var h, st, false)
+        "lastBuildDate"                =>
+            let st = element_stamp(doc, node, 0 - 1, 1, var h.notes)
+            head_dated(var h, st, true)
+        "date"                         =>
+            let st = element_stamp(doc, node, 0 - 1, 0, var h.notes)
+            head_dated(var h, st, true)
+        "generator"                    =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_generator(h.feed, text)
+        "language"                     =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_language(h.feed, text)
+        "copyright"                    =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.rights = Some(rssfeed.text_in(text, RssTextPlain, base, lang))
+        "ttl"                          =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.ttl_minutes = str.to_int(text) ?? 0
+        "image"                        => channel_image(var h, doc, node, base, o)
+        "category"                     =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.push_category(h.feed,
+                rssfeed.category(text, xmltree.attr(doc, node, "domain") ?? "", ""))
+        "managingEditor" | "webMaster" => channel_person(var h, doc, node)
+        "creator"                      =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.push_author(h.feed, rssfeed.person(text, "", ""))
+        _                              =>
+            list.push(h.notes, rsserror.note(RssNoteUnknownElement, at, 0 - 1,
+                                             xmltree.tag_of(doc, node)))
+
+// A channel's `<link>`: the alternate link, and nothing else — a
+// channel has one address and RSS 2.0 gives it no `rel`.
+fn channel_link(var h: Head, doc: xmltree.XmlDocument, node: Int, base: Str, o: RssOptions)
+    let (address, more) = element_url(doc, node, base, 0 - 1, o)
+    list.append(h.notes, more)
+    head_with_link(var h, rssfeed.link(address, "alternate", ""))
+
+// A channel's `<image>`: the feed's logo, which is the one field of the
+// element this package has.
+fn channel_image(var h: Head, doc: xmltree.XmlDocument, node: Int, base: Str, o: RssOptions)
+    match find_named(doc, node, "url")
+        None    => ()
+        Some(u) =>
+            let (address, more) = element_url(doc, u, base, 0 - 1, o)
+            list.append(h.notes, more)
+            h.logo = address
+
+// A channel's `<managingEditor>` and `<webMaster>`: RSS's two people,
+// whose `address (Name)` shape is split with a note.
+fn channel_person(var h: Head, doc: xmltree.XmlDocument, node: Int)
+    let (text, more) = element_text(doc, node, 0 - 1)
+    list.append(h.notes, more)
+    let (who, split) = rss_person(text)
+    if split
+        list.push(h.notes, rsserror.note(RssNoteAuthorSplit, at_of(doc, node), 0 - 1, text))
+    h.feed = rssfeed.push_author(h.feed, who)
+
+// An RSS `<item>` and its children, filling `it`.  The index is the
+// entry's own position in the feed, which is what its notes carry.
+fn rss_item(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, own_ns: Str, base: Str,
+            lang: Str, o: RssOptions)
+    let own_base = element_base(doc, node, base)
+    let own_lang = element_lang(doc, node, lang)
+    for child in xmltree.element_children(doc, node)
+        rss_item_child(var it, doc, child, index, own_ns, own_base, own_lang, o)
+    if it.entry.id == ""
+        let taken = rssfeed.entry_url(it.entry)
+        it.entry = rssfeed.entry_with_id(it.entry, taken, taken != "")
+        list.push(it.notes, rsserror.note(RssNoteSyntheticId, at_of(doc, node), index, taken))
+
+// One child of an item, with the same namespace gate the channel's
+// children got.
+fn rss_item_child(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, own_ns: Str,
+                  base: Str, lang: Str, o: RssOptions)
+    let local = xmltree.local_of(doc, node)
+    let ns = xmltree.namespace_of(doc, node) ?? ""
+    let at = at_of(doc, node)
+    if not readable_in_rss(ns, own_ns, o)
+        list.push(it.notes, rsserror.note(RssNoteUnknownElement, at, index,
+                                          xmltree.tag_of(doc, node)))
+        return
+    match local
+        "title"       =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_with_title(it.entry,
+                rssfeed.text_in(text, RssTextPlain, base, lang))
+        "link"        => item_link(var it, doc, node, index, base, o)
+        "description" =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            list.push(it.notes, rsserror.note(RssNoteContentTypeGuessed, at, index, ""))
+            it.described = Some(rssfeed.text_in(text, RssTextHtml, base, lang))
+        "encoded"     =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            it.body = Some(rssfeed.text_in(text, RssTextHtml, base, lang))
+        "guid"        =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            let permalink = (xmltree.attr(doc, node, "isPermaLink") ?? "true") != "false"
+            it.entry = rssfeed.entry_with_id(it.entry, text, permalink)
+        "pubDate"     =>
+            let st = element_stamp(doc, node, index, 1, var it.notes)
+            it.entry = entry_dated(it.entry, st, false)
+        "date"        =>
+            let st = element_stamp(doc, node, index, 0, var it.notes)
+            it.entry = entry_dated(it.entry, st, true)
+        "author"      =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            let (who, split) = rss_person(text)
+            if split
+                list.push(it.notes, rsserror.note(RssNoteAuthorSplit, at, index, text))
+            it.entry = rssfeed.entry_push_author(it.entry, who)
+        "creator"     =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_push_author(it.entry, rssfeed.person(text, "", ""))
+        "category"    =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_push_category(it.entry,
+                rssfeed.category(text, xmltree.attr(doc, node, "domain") ?? "", ""))
+        "enclosure"   =>
+            let (address, more) = attr_url(doc, node, "url", base, index, o)
+            list.append(it.notes, more)
+            let length = str.to_int(xmltree.attr(doc, node, "length") ?? "") ?? 0
+            it.entry = rssfeed.entry_push_enclosure(it.entry,
+                rssfeed.enclosure(address, xmltree.attr(doc, node, "type") ?? "", length))
+        "source"      =>
+            let (address, more) = attr_url(doc, node, "url", base, index, o)
+            list.append(it.notes, more)
+            it.source_id = address
+        _             =>
+            list.push(it.notes, rsserror.note(RssNoteUnknownElement, at, index,
+                                              xmltree.tag_of(doc, node)))
+
+// An item's `<link>`: the alternate link, and the one address
+// `rssfeed.entry_url` answers with when the item named no other.
+fn item_link(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, base: Str,
+             o: RssOptions)
+    let (address, more) = element_url(doc, node, base, index, o)
+    list.append(it.notes, more)
+    it.entry = rssfeed.entry_push_link(it.entry, rssfeed.link(address, "alternate", ""))
+    if it.entry.url == ""
+        it.entry = rssfeed.entry_with_url(it.entry, address)
+
+// ── reading Atom 1.0 ─────────────────────────────────────────────────
+
+// An Atom `<feed>` and the children of the feed itself, filling `h`.
+// The entries are held as node indices and the caller builds them.
+fn atom_feed(var h: Head, doc: xmltree.XmlDocument, node: Int, base: Str, lang: Str, o: RssOptions)
+    let own_base = element_base(doc, node, base)
+    let own_lang = element_lang(doc, node, lang)
+    h.base = own_base
+    h.lang = own_lang
+    for child in xmltree.element_children(doc, node)
+        atom_feed_child(var h, doc, child, own_base, own_lang, o)
+
+// One child of a feed.
+fn atom_feed_child(var h: Head, doc: xmltree.XmlDocument, node: Int, base: Str, lang: Str,
+                   o: RssOptions)
+    let local = xmltree.local_of(doc, node)
+    let ns = xmltree.namespace_of(doc, node) ?? ""
+    let at = at_of(doc, node)
+    if not readable_in_atom(ns)
+        list.push(h.notes, rsserror.note(RssNoteUnknownElement, at, 0 - 1,
+                                         xmltree.tag_of(doc, node)))
+        return
+    if ns == ns_atom_draft()
+        list.push(h.notes, rsserror.note(RssNoteMismatchedNamespace, at, 0 - 1,
+                                         xmltree.tag_of(doc, node)))
+    match local
+        "entry"       => list.push(h.items, node)
+        "id"          =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_id(h.feed, text)
+        "title"       =>
+            let (t, more) = atom_text(doc, node, base, lang, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_title(h.feed, t)
+        "subtitle"    =>
+            let (t, more) = atom_text(doc, node, base, lang, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_subtitle(h.feed, t)
+        "updated"     =>
+            let st = element_stamp(doc, node, 0 - 1, 0, var h.notes)
+            head_dated(var h, st, true)
+        "link"        =>
+            let (l, more) = atom_link(doc, node, base, 0 - 1, o)
+            list.append(h.notes, more)
+            head_with_link(var h, l)
+        "author"      =>
+            h.feed = rssfeed.push_author(h.feed, atom_person(doc, node))
+        "contributor" => add_contributor(var h.contributors, atom_person(doc, node))
+        "category"    =>
+            h.feed = rssfeed.push_category(h.feed, atom_category(doc, node))
+        "generator"   =>
+            let (text, more) = element_text(doc, node, 0 - 1)
+            list.append(h.notes, more)
+            h.feed = rssfeed.with_generator(h.feed, text)
+        "icon"        =>
+            let (address, more) = element_url(doc, node, base, 0 - 1, o)
+            list.append(h.notes, more)
+            h.icon = address
+        "logo"        =>
+            let (address, more) = element_url(doc, node, base, 0 - 1, o)
+            list.append(h.notes, more)
+            h.logo = address
+        "rights"      =>
+            let (t, more) = atom_text(doc, node, base, lang, 0 - 1)
+            list.append(h.notes, more)
+            h.rights = Some(t)
+        _             =>
+            list.push(h.notes, rsserror.note(RssNoteUnknownElement, at, 0 - 1,
+                                             xmltree.tag_of(doc, node)))
+
+// An Atom category: `term` is the value, and `scheme` and `label` say
+// where it came from and how to show it.
+fn atom_category(doc: xmltree.XmlDocument, node: Int) -> rssfeed.RssCategory
+    rssfeed.category(xmltree.attr(doc, node, "term") ?? "",
+                     xmltree.attr(doc, node, "scheme") ?? "",
+                     xmltree.attr(doc, node, "label") ?? "")
+
+// An Atom `<entry>` and its children, filling `it`.  An entry's `id`,
+// `title` and `updated` are required by RFC 4287 section 4.1.2, so a
+// missing one is noted the way a feed's missing one is.
+fn atom_entry(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, base: Str, lang: Str,
+              o: RssOptions)
+    let own_base = element_base(doc, node, base)
+    let own_lang = element_lang(doc, node, lang)
+    for child in xmltree.element_children(doc, node)
+        atom_entry_child(var it, doc, child, index, own_base, own_lang, o)
+    if it.entry.id == ""
+        list.push(it.notes, missing(at_of(doc, node), index, "id"))
+    if it.entry.title.text == ""
+        list.push(it.notes, missing(at_of(doc, node), index, "title"))
+    if not has_stamp(it.entry.updated)
+        list.push(it.notes, missing(at_of(doc, node), index, "updated"))
+
+// One child of an entry.
+fn atom_entry_child(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, base: Str,
+                    lang: Str, o: RssOptions)
+    let local = xmltree.local_of(doc, node)
+    let ns = xmltree.namespace_of(doc, node) ?? ""
+    let at = at_of(doc, node)
+    if not readable_in_atom(ns)
+        list.push(it.notes, rsserror.note(RssNoteUnknownElement, at, index,
+                                          xmltree.tag_of(doc, node)))
+        return
+    if ns == ns_atom_draft()
+        list.push(it.notes, rsserror.note(RssNoteMismatchedNamespace, at, index,
+                                          xmltree.tag_of(doc, node)))
+    match local
+        "id"          =>
+            let (text, more) = element_text(doc, node, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_with_id(it.entry, text, false)
+        "title"       =>
+            let (t, more) = atom_text(doc, node, base, lang, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_with_title(it.entry, t)
+        "link"        => entry_link(var it, doc, node, index, base, o)
+        "summary"     =>
+            let (t, more) = atom_text(doc, node, base, lang, index)
+            list.append(it.notes, more)
+            it.entry = rssfeed.entry_with_summary(it.entry, t)
+        "content"     => atom_content(var it, doc, node, index, base, lang, o)
+        "published"   =>
+            let st = element_stamp(doc, node, index, 0, var it.notes)
+            it.entry = entry_dated(it.entry, st, false)
+        "updated"     =>
+            let st = element_stamp(doc, node, index, 0, var it.notes)
+            it.entry = entry_dated(it.entry, st, true)
+        "author"      =>
+            it.entry = rssfeed.entry_push_author(it.entry, atom_person(doc, node))
+        "contributor" => add_contributor(var it.contributors, atom_person(doc, node))
+        "category"    =>
+            it.entry = rssfeed.entry_push_category(it.entry, atom_category(doc, node))
+        "rights"      =>
+            let (t, more) = atom_text(doc, node, base, lang, index)
+            list.append(it.notes, more)
+            it.rights = Some(t)
+        "source"      =>
+            it.source_id = child_text(doc, node, "id")
+        _             =>
+            list.push(it.notes, rsserror.note(RssNoteUnknownElement, at, index,
+                                              xmltree.tag_of(doc, node)))
+
+// An entry's link: pushed as a link always, taken as the entry's one
+// address when it is the alternate, and read as a file hanging off the
+// entry when its `rel` is `enclosure`.
+fn entry_link(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, base: Str,
+              o: RssOptions)
+    let (l, more) = atom_link(doc, node, base, index, o)
+    list.append(it.notes, more)
+    it.entry = rssfeed.entry_push_link(it.entry, l)
+    if l.rel == "alternate" and it.entry.url == ""
+        it.entry = rssfeed.entry_with_url(it.entry, l.href)
+    if l.rel == "enclosure"
+        it.entry = rssfeed.entry_push_enclosure(it.entry,
+            rssfeed.enclosure(l.href, l.mime, l.length))
+
+// An Atom `content`: the text with the reading its `type` names, and
+// nothing at all when the element carries a `src` — RFC 4287 section
+// 4.1.3 lets the content live at a URL, which this package does not
+// fetch, so it is skipped with a note.
+fn atom_content(var it: Item, doc: xmltree.XmlDocument, node: Int, index: Int, base: Str, lang: Str,
+                o: RssOptions)
+    let address = xmltree.attr(doc, node, "src") ?? ""
+    if address != ""
+        list.push(it.notes, rsserror.note(RssNoteUnknownElement, at_of(doc, node), index,
+                                          xmltree.tag_of(doc, node)))
+        return
+    let (t, more) = atom_text(doc, node, base, lang, index)
+    list.append(it.notes, more)
+    it.entry = rssfeed.entry_with_content(it.entry, t)
+
+// ── the whole read ───────────────────────────────────────────────────
+
+// The entries of a feed, in the order the walk met them, with the
+// truncation note when the ceiling cut them off.
+fn head_entries(doc: xmltree.XmlDocument, h: Head,
+                o: RssOptions) -> ([rssfeed.RssEntry], [rsserror.RssNote])
+    var out: [rssfeed.RssEntry] = []
+    var notes: [rsserror.RssNote] = []
+    var index = 0
+    for item in h.items
+        if o.max_entries > 0 and index >= o.max_entries
+            break
+        var it = new_item()
+        if h.format == RssFormatRss20
+            rss_item(var it, doc, item, index, h.own_ns, h.base, h.lang, o)
+        else
+            atom_entry(var it, doc, item, index, h.base, h.lang, o)
+        list.append(notes, it.notes)
+        list.push(out, finish_item(it))
+        index = index + 1
+    if o.max_entries > 0 and list.len(h.items) > o.max_entries
+        list.push(notes, rsserror.note(RssNoteEntriesTruncated,
+                                       truncated_at(doc, h.items, o.max_entries), 0 - 1, ""))
+    (out, notes)
+
+// The head and entries of an RSS document, from its `<rss>` root on.
+fn complete_rss(doc: xmltree.XmlDocument, node: Int, declared: Str, extra: [rsserror.RssNote],
+                o: RssOptions) -> Result<RssRead, rsserror.RssFault>
+    var h = new_head(extra)
+    h.format = RssFormatRss20
+    h.own_ns = xmltree.namespace_of(doc, node) ?? ""
+    list.append(h.notes, namespace_note(doc, node, 0 - 1))
+    match find_named(doc, node, "channel")
+        Some(c) => rss_channel(var h, doc, c, h.own_ns, o.base, "", o)
+        None    => ()
+    let (entries, more) = head_entries(doc, h, o)
+    list.append(h.notes, more)
+    list.append(h.notes, duplicates(entries))
+    var feed = finish_head(h)
+    for e in entries
+        feed = rssfeed.push_entry(feed, e)
+    list.append(h.notes, rss_required(feed, at_of(doc, node)))
+    let kept = gate(h.notes, o)!
+    Ok(RssRead {
+        feed: feed,
+        format: RssFormatRss20,
+        notes: kept,
+        declared_encoding: declared })
+
+// The same for an Atom document.  There is no root namespace note:
+// Atom requires its namespace, and the root was checked in it.
+fn complete_atom(doc: xmltree.XmlDocument, node: Int, declared: Str, extra: [rsserror.RssNote],
+                 o: RssOptions) -> Result<RssRead, rsserror.RssFault>
+    var h = new_head(extra)
+    h.format = RssFormatAtom10
+    h.own_ns = ns_atom()
+    atom_feed(var h, doc, node, o.base, "", o)
+    let (entries, more) = head_entries(doc, h, o)
+    list.append(h.notes, more)
+    list.append(h.notes, duplicates(entries))
+    var feed = finish_head(h)
+    for e in entries
+        feed = rssfeed.push_entry(feed, e)
+    list.append(h.notes, atom_required(feed, at_of(doc, node)))
+    let kept = gate(h.notes, o)!
+    Ok(RssRead {
+        feed: feed,
+        format: RssFormatAtom10,
+        notes: kept,
+        declared_encoding: declared })
+
+// An RSS document's version checked and its channel read.
+fn rss_read(doc: xmltree.XmlDocument, node: Int, declared: Str, extra: [rsserror.RssNote],
+            o: RssOptions) -> Result<RssRead, rsserror.RssFault>
+    let version = xmltree.attr(doc, node, "version") ?? ""
+    if not version_readable(version)
+        return Err(rsserror.fault(RssUnsupportedVersion(version), at_of(doc, node), 0 - 1))
+    complete_rss(doc, node, declared, extra, o)
+
+// A feed out of a tree, whichever format it is, with the format the
+// caller pinned or none at all.
+fn read_root(doc: xmltree.XmlDocument, wanted: rssfeed.RssFormat, declared: Str,
+             extra: [rsserror.RssNote], o: RssOptions) -> Result<RssRead, rsserror.RssFault>
+    match xmltree.document_element(doc)
+        // cov: skip — every caller refuses a document with no element before this
+        None       => Err(rsserror.fault(RssNoFeedElement(""), 0, 0 - 1))
+        Some(root) =>
+            let local = xmltree.local_of(doc, root)
+            let ns = xmltree.namespace_of(doc, root) ?? ""
+            match refused_root(local, ns)
+                Some(kind) =>
+                    return Err(rsserror.fault(kind, at_of(doc, root), 0 - 1))
+                None       => ()
+            if local == "rss" and (wanted == RssFormatUnknown or wanted == RssFormatRss20)
+                return rss_read(doc, root, declared, extra, o)
+            if local == "feed" and ns == ns_atom() and (wanted == RssFormatUnknown or wanted == RssFormatAtom10)
+                return complete_atom(doc, root, declared, extra, o)
+            Err(rsserror.fault(RssNoFeedElement(xmltree.tag_of(doc, root)), at_of(doc, root), 0 - 1))
+
+// A feed out of text: the size bound, the declaration, the tree, and
+// then whichever format the caller pinned or the root says.
+fn read_bytes(source: Str, wanted: rssfeed.RssFormat,
+              o: RssOptions) -> Result<RssRead, rsserror.RssFault>
+    if o.max_bytes > 0 and str.len(source) > o.max_bytes
+        return Err(rsserror.fault(RssTooLarge(o.max_bytes), 0, 0 - 1))
+    let declared = declared_encoding(source)
+    let doc = doc_of(masked_source(source), o)!
+    read_root(doc, wanted, declared, encoding_notes(declared), o)
+
+// ── one entry at a time ──────────────────────────────────────────────
+
+// Where one entry element is in a source, what its start tag carried,
+// and whether anything went wrong before it — the streaming reader's
+// one question about the bytes.
+struct ItemAt
+    // Where the start tag begins, or `None` when the feed held no more
+    // entries.
+    start: ?Int
+    // The scanner the start tag was met with, which is where a stream
+    // holds its position so that this same entry is found again.
+    outside: xmlparse.XmlScanner
+    // The scanner just past the start tag, which is where the entry's
+    // content begins and where the search for the next one starts.
+    inside: xmlparse.XmlScanner
+    // The start tag's attributes, which carry its `xml:base` and its
+    // `xml:lang`.
+    attrs: [xmlparse.XmlAttr]
+    // Whether the element was written `<item/>`.
+    empty: Bool
+    // A fault that ends the read rather than a boundary.
+    fault: ?rsserror.RssFault
+
+// The name an end tag writes, for matching it against the open
+// elements.  Read from the source, because an XML fault answers a
+// position and no name.
+fn end_name(source: Str, at: Int) -> Str
+    var e = at + 2
+    for _ in at + 2..str.len(source)
+        let c = str.byte_at_or(source, e, 62)
+        if c == '>' or is_space_byte(c)
+            break
+        e = e + 1
+    str.slice(source, at + 2, e)
+
+// How many open elements an end tag closes: the element it names and
+// everything inside it.  Zero when it names none, which XML calls a
+// stray end tag.
+fn closed_by(s: xmlparse.XmlScanner, source: Str, at: Int) -> Int
+    let name = end_name(source, at)
+    let depth = list.len(s.open)
+    var k = 0
+    while k < depth
+        if xmlparse.text_at(s, s.open[depth - 1 - k]) == name
+            return k + 1
+        k = k + 1
+    0
+
+// The scanner after an end tag that did not match was dealt with: at
+// `to`, with the innermost `pop` open elements gone.  The repair is
+// xml-nv's own, because a stream that dropped the end tag and kept the
+// depth would miss every entry after it.
+fn resumed(s: xmlparse.XmlScanner, to: Int, pop: Int) -> xmlparse.XmlScanner
+    let keep = list.len(s.open) - pop
+    XmlScanner {
+        source: s.source,
+        at: to,
+        open: s.open[0:keep],
+        limits: s.limits,
+        after_root: s.after_root or pop > 0 and keep == 0,
+        doctype_seen: s.doctype_seen }
+
+// The next entry element at a format's own depth, or the end of the
+// feed, with the fault that stopped the scan when it was not one XML
+// recovers from.  A recoverable fault is repaired the way xml-nv
+// repairs it — the end tag dropped, the elements it closed popped — and
+// the scan continues, because a stream that gave up there would say
+// "done" for a feed a whole read reads in full.
+fn item_at(source: Str, from: xmlparse.XmlScanner, name: Str, floor: Int) -> ItemAt
+    var here = from
+    var start: ?Int = None
+    var outside = from
+    var inside = from
+    var attrs: [xmlparse.XmlAttr] = []
+    var empty = false
+    var fault: ?rsserror.RssFault = None
+    for _ in 0..str.len(source)
+        let before = here
+        match xmlparse.next_event(here)
+            Err(f)   =>
+                if not xmlerror.is_recoverable(f.kind)
+                    fault = Some(rsserror.fault(RssNotXml(f), f.at, 0 - 1))
+                    break
+                if f.kind == XmlUnexpectedEnd
+                    break
+                here = resumed(before, f.to, closed_by(before, source, f.at))
+            Ok(step) =>
+                here = step.scanner
+                match step.event.kind
+                    XmlStartTag(q, a) =>
+                        if xmlparse.depth(before) == floor and local_part(xmlparse.text_at(step.scanner, q)) == name
+                            start = Some(step.event.span.start)
+                            outside = before
+                            inside = step.scanner
+                            attrs = a[:]
+                            break
+                    XmlEmptyTag(q, a) =>
+                        if xmlparse.depth(before) == floor and local_part(xmlparse.text_at(step.scanner, q)) == name
+                            start = Some(step.event.span.start)
+                            outside = before
+                            inside = step.scanner
+                            attrs = a[:]
+                            empty = true
+                            break
+                    XmlEof            =>
+                        break
+                    _                 => ()
+    var stop = inside
+    if start == None
+        stop = here
+    ItemAt { start: start, outside: outside, inside: stop, attrs: attrs, empty: empty,
+             fault: fault }
+
+// The stream at a new position, with its note list replaced.
+fn moved(s: RssStream, scanner: xmlparse.XmlScanner, count: Int,
+         notes: [rsserror.RssNote]) -> RssStream
+    RssStream {
+        head: s.head,
+        format: s.format,
+        options: s.options,
+        scanner: scanner,
+        count: count,
+        notes: notes }
+
+// A step that says the feed is finished.
+fn finished(s: RssStream, notes: [rsserror.RssNote]) -> RssEntryStep
+    RssEntryStep {
+        stream: s,
+        entry: None,
+        notes: notes,
+        done: true }
+
+// The tags a format's head document is closed with, so that the bytes
+// up to the first entry are a whole document xml-nv can build.
+fn head_close(format: rssfeed.RssFormat) -> Str
+    if format == RssFormatRss20
+        return "</channel></rss>"
+    "</feed>"
+
+// The head document: the source up to where the first entry begins,
+// closed with the tags it has not reached yet.  A feed with no entries
+// is already a whole document and is read as it stands.
+fn head_text(source: Str, boundary: ?Int, format: rssfeed.RssFormat) -> Str
+    match boundary
+        None     => source
+        Some(at) => str.slice(source, 0, at) + head_close(format)
+
+// The base and language two `xml:` attributes establish, the base
+// joined to the one in effect.
+fn attrs_context(attrs: [xmlparse.XmlAttr], sc: xmlparse.XmlScanner, outer: Str,
+                 lang: Str) -> (Str, Str)
+    var base = outer
+    var own_lang = lang
+    for a in attrs
+        let name = xmlparse.text_at(sc, a.name)
+        if name == "xml:base"
+            base = joined_base(decode_value(sc, a.value), outer)
+        else if name == "xml:lang"
+            own_lang = decode_value(sc, a.value)
+    (base, own_lang)
+
+// The base, language and namespace a stream's root element establishes,
+// re-read from the source because a scanner holds only what it has not
+// passed and the root is behind it.  The namespace is the document's
+// own, which is what the entries' children are checked against.
+fn root_context(source: Str, outer: Str) -> (Str, Str, Str)
+    let (tag, attrs, sc) = root_tag(source, xmlparse.default_limits())
+    let (base, lang) = attrs_context(attrs, sc, outer, "")
+    (base, lang, bound_ns(sc, attrs, prefix_part(tag)))
+
+// The base, language and namespace in effect for the entries of a
+// stream.  A feed establishes them on the root and, in RSS, on the
+// channel, so re-reading two start tags is enough.
+fn stream_context(s: RssStream) -> (Str, Str, Str)
+    let source = s.scanner.source
+    let (root_base, root_lang, own_ns) = root_context(source, s.options.base)
+    if s.format != RssFormatRss20
+        return (root_base, root_lang, own_ns)
+    let channel = item_at(source, xmlparse.scanner(source), "channel", 1)
+    if channel.start == None
+        return (root_base, root_lang, own_ns)
+    let (base, lang) = attrs_context(channel.attrs, channel.inside, root_base, root_lang)
+    (base, lang, own_ns)
+
+// The one element a stream step reads: an empty tag has no content, and
+// a tree built from just inside a start tag answers that element's
+// children as the document node's.
+fn fragment_doc(at: ItemAt) -> xmltree.XmlDocument
+    if at.empty
+        return xmltree.build("")
+    xmltree.build_from(at.inside)
+
+// The format a root element names, or `RssFormatUnknown` for one that
+// names none of the three.
+fn stream_format(local: Str, ns: Str) -> rssfeed.RssFormat
+    if local == "rss"
+        return RssFormatRss20
+    if local == "feed" and ns == ns_atom()
+        return RssFormatAtom10
+    RssFormatUnknown
+
+// The head of a stream: the bytes up to the first entry, built and
+// walked, with the entries left in the source for `next_entry`.
+fn open_stream(source: Str, declared: Str, format: rssfeed.RssFormat, from: xmlparse.XmlScanner,
+               o: RssOptions) -> Result<RssStream, rsserror.RssFault>
+    let at = item_at(source, from, entry_name(format), entry_floor(format))
+    match at.fault
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    let text = head_text(source, at.start, format)
+    let doc = xmltree.build_with(text, limits_of(o))
+    match fatal_issue(doc, o.max_depth)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    var h = new_head(encoding_notes(declared))
+    h.format = format
+    let (base, lang, own_ns) = root_context(source, o.base)
+    h.own_ns = own_ns
+    match xmltree.document_element(doc)
+        // cov: skip — fatal_issue above refuses a head document with no element
+        None       => ()
+        Some(root) =>
+            if format == RssFormatRss20
+                match find_named(doc, root, "channel")
+                    Some(c) => rss_channel(var h, doc, c, own_ns, base, lang, o)
+                    None    => ()
+            else
+                atom_feed(var h, doc, root, base, lang, o)
+    let kept = gate(h.notes, o)!
+    Ok(RssStream {
+        head: finish_head(h),
+        format: format,
+        options: o,
+        scanner: at.outside,
+        count: 0,
+        notes: kept })
+
+// One entry out of a stream, or the end of the feed.
+fn stream_step(s: RssStream) -> Result<RssEntryStep, rsserror.RssFault>
+    let source = s.scanner.source
+    let at = item_at(source, s.scanner, entry_name(s.format), entry_floor(s.format))
+    match at.fault
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    if at.start == None
+        return Ok(finished(s, []))
+    let doc = fragment_doc(at)
+    let (base, lang, own_ns) = stream_context(s)
+    let (item_base, item_lang) = attrs_context(at.attrs, at.inside, base, lang)
+    var it = new_item()
+    if s.format == RssFormatRss20
+        rss_item(var it, doc, 0, s.count, own_ns, item_base, item_lang, s.options)
+    else
+        atom_entry(var it, doc, 0, s.count, item_base, item_lang, s.options)
+    var all = list.clone(s.notes)
+    list.append(all, it.notes)
+    let kept = gate(all, s.options)!
+    Ok(RssEntryStep {
+        stream: moved(s, at.inside, s.count + 1, kept),
+        entry: Some(finish_item(it)),
+        notes: it.notes[:],
+        done: false })
 
 // How much deviation a read accepts.
 pub enum RssTolerance
@@ -90,7 +1747,14 @@ pub struct RssOptions
 //     println("${rssread.default_options().max_depth}")
 // ```
 pub fn default_options() -> RssOptions []
-    todo("rss-nv.rssread.default_options")
+    RssOptions {
+        tolerance: RssLenient,
+        base: "",
+        max_entries: 0,
+        max_bytes: 0,
+        max_depth: 64,
+        resolve_relative: true,
+        read_extensions: true }
 
 // `o` with its tolerance set.
 //
@@ -102,7 +1766,14 @@ pub fn default_options() -> RssOptions []
 //     println("${o.max_depth}")
 // ```
 pub fn with_tolerance(o: RssOptions, t: RssTolerance) -> RssOptions []
-    todo("rss-nv.rssread.with_tolerance")
+    RssOptions {
+        tolerance: t,
+        base: o.base,
+        max_entries: o.max_entries,
+        max_bytes: o.max_bytes,
+        max_depth: o.max_depth,
+        resolve_relative: o.resolve_relative,
+        read_extensions: o.read_extensions }
 
 // `o` with the document's own address set — the URL it was fetched
 // from, which relative references resolve against.
@@ -114,7 +1785,14 @@ pub fn with_tolerance(o: RssOptions, t: RssTolerance) -> RssOptions []
 //     println(rssread.with_base(rssread.default_options(), "https://example.com/f.xml").base)
 // ```
 pub fn with_base(o: RssOptions, base: Str) -> RssOptions []
-    todo("rss-nv.rssread.with_base")
+    RssOptions {
+        tolerance: o.tolerance,
+        base: base,
+        max_entries: o.max_entries,
+        max_bytes: o.max_bytes,
+        max_depth: o.max_depth,
+        resolve_relative: o.resolve_relative,
+        read_extensions: o.read_extensions }
 
 // `o` with a ceiling on how many entries are built.
 //
@@ -125,7 +1803,14 @@ pub fn with_base(o: RssOptions, base: Str) -> RssOptions []
 //     println("${rssread.with_max_entries(rssread.default_options(), 10).max_entries}")
 // ```
 pub fn with_max_entries(o: RssOptions, n: Int) -> RssOptions []
-    todo("rss-nv.rssread.with_max_entries")
+    RssOptions {
+        tolerance: o.tolerance,
+        base: o.base,
+        max_entries: n,
+        max_bytes: o.max_bytes,
+        max_depth: o.max_depth,
+        resolve_relative: o.resolve_relative,
+        read_extensions: o.read_extensions }
 
 // What a read produced.
 pub struct RssRead
@@ -160,9 +1845,16 @@ pub struct RssRead
 //     println(rssfeed.format_name(rssread.sniff("<feed xmlns=\"http://www.w3.org/2005/Atom\"/>")))
 // ```
 pub fn sniff(source: Str) -> rssfeed.RssFormat []
-    todo("rss-nv.rssread.sniff")
+    if first_byte(source) == Some('{')
+        return RssFormatJson11
+    let (local, ns) = root_name(source)
+    if local == "rss"
+        return RssFormatRss20
+    if local == "feed" and ns == ns_atom()
+        return RssFormatAtom10
+    RssFormatUnknown
 
-// A feed out of XML or JSON text, with the default options.
+// A feed out of XML text, with the default options.
 //
 // The one call most callers make.
 //
@@ -176,9 +1868,9 @@ pub fn sniff(source: Str) -> rssfeed.RssFormat []
 //         Err(_) => println("no")
 // ```
 pub fn read(source: Str) -> Result<RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssread.read")
+    read_with(source, default_options())
 
-// A feed out of XML or JSON text, with the options a caller chose.
+// A feed out of XML text, with the options a caller chose.
 //
 // ```novo
 // use std.list
@@ -191,7 +1883,7 @@ pub fn read(source: Str) -> Result<RssRead, rsserror.RssFault> []
 //         Err(_) => println("refused")
 // ```
 pub fn read_with(source: Str, o: RssOptions) -> Result<RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssread.read_with")
+    read_bytes(source, RssFormatUnknown, o)
 
 // A feed out of a tree xml-nv already built.
 //
@@ -211,7 +1903,11 @@ pub fn read_with(source: Str, o: RssOptions) -> Result<RssRead, rsserror.RssFaul
 //         Err(_) => println("no")
 // ```
 pub fn read_xml(doc: xmltree.XmlDocument, o: RssOptions) -> Result<RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssread.read_xml")
+    match fatal_issue(doc, o.max_depth)
+        Some(f) => Err(f)
+        None    =>
+            let declared = declared_encoding(whole_source(doc))
+            read_root(doc, RssFormatUnknown, declared, encoding_notes(declared), o)
 
 // A feed out of XML text, refusing anything that is not RSS 2.0.
 //
@@ -228,7 +1924,7 @@ pub fn read_xml(doc: xmltree.XmlDocument, o: RssOptions) -> Result<RssRead, rsse
 //         Err(_) => println("no")
 // ```
 pub fn read_rss20(source: Str, o: RssOptions) -> Result<RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssread.read_rss20")
+    read_bytes(source, RssFormatRss20, o)
 
 // A feed out of XML text, refusing anything that is not Atom 1.0.
 //
@@ -241,7 +1937,7 @@ pub fn read_rss20(source: Str, o: RssOptions) -> Result<RssRead, rsserror.RssFau
 //         Err(_) => println("no")
 // ```
 pub fn read_atom10(source: Str, o: RssOptions) -> Result<RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssread.read_atom10")
+    read_bytes(source, RssFormatAtom10, o)
 
 // ── one entry at a time ──────────────────────────────────────────────
 //
@@ -298,7 +1994,26 @@ pub struct RssEntryStep
 //         Err(_) => println("no")
 // ```
 pub fn stream(source: Str, o: RssOptions) -> Result<RssStream, rsserror.RssFault> []
-    todo("rss-nv.rssread.stream")
+    if first_byte(source) == Some('{')
+        return Err(rsserror.fault(RssNotWritable("stream", RssFormatJson11), 0, 0 - 1))
+    if o.max_bytes > 0 and str.len(source) > o.max_bytes
+        return Err(rsserror.fault(RssTooLarge(o.max_bytes), 0, 0 - 1))
+    let declared = declared_encoding(source)
+    let masked = masked_source(source)
+    let (tag, attrs, sc) = root_tag(masked, limits_of(o))
+    let local = local_part(tag)
+    let ns = bound_ns(sc, attrs, prefix_part(tag))
+    match refused_root(local, ns)
+        Some(kind) =>
+            return Err(rsserror.fault(kind, 0, 0 - 1))
+        None       => ()
+    let version = tag_attr(sc, attrs, "version")
+    if local == "rss" and not version_readable(version)
+        return Err(rsserror.fault(RssUnsupportedVersion(version), 0, 0 - 1))
+    let format = stream_format(local, ns)
+    if format == RssFormatUnknown
+        return Err(rsserror.fault(RssNoFeedElement(tag), 0, 0 - 1))
+    open_stream(masked, declared, format, sc, o)
 
 // The next entry, or the end.
 //
@@ -314,7 +2029,11 @@ pub fn stream(source: Str, o: RssOptions) -> Result<RssStream, rsserror.RssFault
 //         Err(_) => println("no")
 // ```
 pub fn next_entry(s: RssStream) -> Result<RssEntryStep, rsserror.RssFault> []
-    todo("rss-nv.rssread.next_entry")
+    if s.options.max_entries > 0 and s.count >= s.options.max_entries
+        let notes = [rsserror.note(RssNoteEntriesTruncated, 0, 0 - 1, "")]
+        let kept = gate(notes, s.options)!
+        return Ok(finished(s, kept))
+    stream_step(s)
 
 // The feed's own fields with no entries in them — what `stream` had
 // after reading the head.
@@ -328,7 +2047,7 @@ pub fn next_entry(s: RssStream) -> Result<RssEntryStep, rsserror.RssFault> []
 //         Err(_) => println("no")
 // ```
 pub fn head_of(s: RssStream) -> rssfeed.RssFeed []
-    todo("rss-nv.rssread.head_of")
+    s.head
 
 // Every note the stream has filed so far.
 //
@@ -342,7 +2061,7 @@ pub fn head_of(s: RssStream) -> rssfeed.RssFeed []
 //         Err(_) => println("no")
 // ```
 pub fn stream_notes(s: RssStream) -> [rsserror.RssNote] []
-    todo("rss-nv.rssread.stream_notes")
+    s.notes[:]
 
 // ── what a read found ────────────────────────────────────────────────
 
@@ -358,7 +2077,7 @@ pub fn stream_notes(s: RssStream) -> [rsserror.RssNote] []
 //         Err(_) => println("no")
 // ```
 pub fn notes_of(r: RssRead) -> [rsserror.RssNote] []
-    todo("rss-nv.rssread.notes_of")
+    r.notes[:]
 
 // Whether a strict read of the same source would have been refused —
 // `true` when any note's kind `rsserror.stops_strict` answers true
@@ -377,4 +2096,7 @@ pub fn notes_of(r: RssRead) -> [rsserror.RssNote] []
 //         Err(_) => println("no")
 // ```
 pub fn would_fail_strict(r: RssRead) -> Bool []
-    todo("rss-nv.rssread.would_fail_strict")
+    for n in r.notes
+        if rsserror.stops_strict(n.kind)
+            return true
+    false

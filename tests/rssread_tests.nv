@@ -1,10 +1,6 @@
 // rssread_tests.nv — three formats into one value, and the tolerance
 // policy that decides what a deviation costs.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE VECTORS ARE feedparser's, in shape.  Its corpus is a few
 // thousand files each of which is a minimal feed with exactly one
 // thing wrong, and the assertion is on what the parsed result holds.
@@ -160,7 +156,7 @@ fn test_strict_refuses_exactly_the_notes_the_table_names() [io]
                 _                => test.assert(false)
 
     test.case("an unknown element does NOT — every real feed has one")
-    test.assert(rsserror.stops_strict(RssNoteUnknownElement) == false)
+    test.assert(not rsserror.stops_strict(RssNoteUnknownElement))
 
 @test
 fn test_the_bozo_flag_is_recomputed_from_the_list() [io]
@@ -171,7 +167,7 @@ fn test_the_bozo_flag_is_recomputed_from_the_list() [io]
     match rssread.read(clean)
         Err(_) => test.assert(false)
         Ok(r)  =>
-            test.assert(rssread.would_fail_strict(r) == false)
+            test.assert(not rssread.would_fail_strict(r))
             test.assert(list.len(rssread.notes_of(r)) == 0)
 
 @test
@@ -183,7 +179,7 @@ fn test_rdf_and_atom_draft_are_refused_by_name() [io]
             match f.kind
                 RssRdfRefused => test.assert(true)
                 _             => test.assert(false)
-            test.assert(rsserror.is_recoverable(f.kind) == false)
+            test.assert(not rsserror.is_recoverable(f.kind))
 
     test.case("Atom 0.3 has three dates where 1.0 has two, so it is refused too")
     match rssread.read("<feed xmlns=\"http://purl.org/atom/ns#\" version=\"0.3\"/>")
@@ -202,7 +198,7 @@ fn test_bytes_that_are_not_xml_are_not_a_tolerance_question() [io]
             match f.kind
                 RssNotXml(_) => test.assert(true)
                 _            => test.assert(false)
-            test.assert(rsserror.is_recoverable(f.kind) == false)
+            test.assert(not rsserror.is_recoverable(f.kind))
 
 @test
 fn test_a_relative_reference_is_resolved_against_what_the_caller_says() [io]
@@ -275,7 +271,7 @@ fn test_the_head_is_available_before_the_first_entry() [io]
             match rssread.next_entry(s)
                 Err(_)   => test.assert(false)
                 Ok(step) =>
-                    test.assert(step.done == false)
+                    test.assert(not step.done)
                     match step.entry
                         Some(e) => test.assert(e.id == "urn:1")
                         None    => test.assert(false)

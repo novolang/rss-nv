@@ -1,10 +1,6 @@
 // rsswrite_tests.nv — a feed back out, and what each format cannot
 // carry.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE ASSERTIONS ARE ABOUT REFUSALS, on purpose.  A writer's bugs are
 // not in the bytes it produces for the ordinary case — those are
 // obvious the first time anybody subscribes — they are in what it

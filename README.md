@@ -13,12 +13,6 @@ It is a port of the Rust crate
 [rss](https://github.com/rust-syndication/rss) and of Python's
 [feedparser](https://github.com/kurtmckee/feedparser).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What a feed is
 
 A feed has a title, an address of its own, a last-updated stamp and a
@@ -69,7 +63,8 @@ use rssfeed
 use rssread
 
 fn main() [io]
-    // Bytes as they arrived, in any of the three formats.
+    // Bytes as they arrived, in either XML format.  A JSON Feed is a
+    // value rather than text and goes through `rssjson`.
     let source = "<rss version=\"2.0\"><channel><title>Example</title></channel></rss>"
 
     match rssread.read(source)
@@ -87,10 +82,9 @@ fn main() [io]
                 println("  note: ${rsserror.note_text(n)}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: rss-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`: the seven suites
+are part of the package, and their assertions are what the bodies here
+are measured against.
 
 ## What the package contains
 
@@ -105,10 +99,16 @@ specification the implementation will have to satisfy.
 
 ## How to choose an entry point
 
-**`rssread.read` takes bytes and answers a feed.** It detects the
-format. `read_with` takes options. `read_rss20` and `read_atom10` take
-a format the caller already knows, and `read_xml` takes a document
+**`rssread.read` takes RSS 2.0 or Atom 1.0 bytes and answers a
+feed.** It tells the two apart and refuses RSS 1.0 and Atom 0.3 by
+name. `read_with` takes options. `read_rss20` and `read_atom10` take a
+format the caller already knows, and `read_xml` takes a document
 xml-nv has already parsed.
+
+**`rssjson.read_value` is the JSON Feed door** — the format arrives as
+a value rather than as text, and `read_text` is the call for a caller
+holding bytes. `rssread.sniff` names the format of either kind of
+source without building a feed.
 
 **`rssread.stream` reads as far as the first entry**, so a feed's title
 and stamp are available immediately, and `next_entry` answers one entry
@@ -269,6 +269,7 @@ novo test tests/rssdate_tests.nv    # RFC 822, RFC 3339, and the tolerant parse
 novo test tests/rssread_tests.nv    # the three readers and the repairs
 novo test tests/rssjson_tests.nv    # JSON Feed
 novo test tests/rsswrite_tests.nv   # the writers and what each format refuses
+novo test tests/rss_edge_tests.nv   # the tables, the corners, and the refusals
 ```
 
 The normative sources are the RSS 2.0 specification, RFC 4287 for Atom
@@ -282,42 +283,6 @@ the same value, that each repair in rule 5 through rule 12 files the
 named note, that RSS 1.0 and Atom 0.3 are refused by name, that a
 strict read stops at the first note `stops_strict` answers true for,
 and that `writable` names every field a target cannot carry.
-
-The tests compile today and fail at run, each on the
-`not implemented: rss-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every `pub struct` and `pub enum` in the six modules | the types are declared |
-| `rsserror.fault`, `.note`, `.stops_strict`, `.strict_kinds` | no |
-| `rsserror.note_name`, `.note_text`, `.kind_name`, `.message`, `.is_recoverable` | no |
-| `rsserror.notes_for_entry`, `.notes_of_kind` | no |
-| `rssfeed.empty_feed`, `.empty_entry`, `.plain`, `.html`, `.xhtml`, `.text_in` | no |
-| `rssfeed.link`, `.link_full`, `.person`, `.category`, `.enclosure`, `.stamp` | no |
-| `rssfeed.with_id`, `.with_title`, `.with_subtitle`, `.with_updated`, `.with_language`, `.with_generator` | no |
-| `rssfeed.push_link`, `.push_author`, `.push_category`, `.push_entry` | no |
-| `rssfeed.entry_with_id`, `.entry_with_title`, `.entry_with_content`, `.entry_with_summary`, `.entry_with_url` | no |
-| `rssfeed.entry_with_published`, `.entry_with_updated` | no |
-| `rssfeed.entry_push_link`, `.entry_push_author`, `.entry_push_category`, `.entry_push_enclosure` | no |
-| `rssfeed.text_is_markup`, `.link_with_rel`, `.links_with_rel` | no |
-| `rssfeed.self_url`, `.site_url`, `.entry_url`, `.entry_body`, `.entry_when` | no |
-| `rssfeed.newest`, `.compare_stamps`, `.sorted_entries`, `.entry_by_id` | no |
-| `rssfeed.format_name`, `.format_mime` | no |
-| `rssdate.formats`, `.parse_rfc822`, `.parse_rfc3339`, `.parse_any`, `.shape_of` | no |
-| `rssdate.format_rfc822`, `.format_rfc3339`, `.zone_offset`, `.widen_year`, `.epoch_seconds` | no |
-| `rssread.default_options`, `.with_tolerance`, `.with_base`, `.with_max_entries` | no |
-| `rssread.sniff`, `.read`, `.read_with`, `.read_xml`, `.read_rss20`, `.read_atom10` | no |
-| `rssread.stream`, `.next_entry`, `.head_of`, `.stream_notes` | no |
-| `rssread.notes_of`, `.would_fail_strict` | no |
-| `rssjson.versions`, `.read_value`, `.read_text`, `.is_feed`, `.unread_members` | no |
-| `rssjson.to_value`, `.entry_to_value`, `.entry_from_value` | no |
-| `rsswrite.default_options`, `.compact`, `.with_lossy`, `.with_self_url`, `.with_max_entries` | no |
-| `rsswrite.writable`, `.write`, `.write_rss20`, `.write_atom10`, `.write_json11` | no |
-| `rsswrite.write_entry`, `.write_head`, `.write_tail`, `.write_len` | no |
 
 ## Licence
 

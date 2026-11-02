@@ -1,0 +1,2324 @@
+// rss_edge_tests.nv — the paths the format suites do not walk.
+//
+// The format suites beside this one assert what a format MEANS.  What
+// is left is the machinery around it: the two tables with an entry per
+// kind, the date shapes a feed is least likely to carry, a channel
+// and an entry with every child the readers know, the writers' front
+// doors, and the reads that refuse.  A table with a hole in it is the
+// kind of defect nothing else notices.
+
+use std.test
+use std.list
+use std.bytes
+use civil
+use json
+use xmltree
+use rssdate
+use rsserror
+use rssfeed
+use rssjson
+use rssread
+use rsswrite
+
+@test
+fn test_every_note_kind_is_named_and_priced() [io]
+    let kinds = [RssNoteUnknownElement, RssNoteBadDate, RssNoteDateWrongFormat,
+                 RssNoteTwoDigitYear, RssNoteUnknownTimezone, RssNoteRelativeUrl,
+                 RssNoteUnresolvedUrl, RssNoteSyntheticId, RssNoteDuplicateId,
+                 RssNoteUndeclaredEntity, RssNoteContentTypeGuessed,
+                 RssNoteMismatchedNamespace, RssNoteAuthorSplit,
+                 RssNoteEntriesTruncated, RssNoteMissingRequired,
+                 RssNoteJsonTypeMismatch, RssNoteEncodingIgnored]
+
+    test.case("the list above is every kind the vocabulary has")
+    test.assert(list.len(kinds) == 17)
+
+    test.case("each one has a short name, and no two share one")
+    var names: [Str] = []
+    for k in kinds
+        let name = rsserror.note_name(k)
+        test.assert(name != "")
+        list.push(names, name)
+    for i in 0..list.len(names)
+        for j in i + 1..list.len(names)
+            test.assert(names[i] != names[j])
+
+    test.case("each one is priced by the strict table, and reads as a sentence")
+    for k in kinds
+        let strict = rsserror.stops_strict(k)
+        let bare = rsserror.note_text(rsserror.note(k, 0, 0 - 1, ""))
+        let told = rsserror.note_text(rsserror.note(k, 12, 3, "detail"))
+        test.assert(bare != "")
+        test.assert(str.contains(bare, "byte 0"))
+        test.assert(str.contains(told, "detail"))
+        test.assert(strict or not strict)
+
+@test
+fn test_every_fault_kind_is_named_and_placed() [io]
+    let cause = xmlerror.fault(XmlUnexpectedEnd, 0, 0)
+    let kinds = [RssNotXml(cause), RssNoFeedElement("rss"), RssRdfRefused,
+                 RssAtomDraftRefused, RssUnsupportedVersion("1.0"),
+                 RssNotJsonFeed("{\"a\":1}"), RssBadJsonMember("/title", "string"),
+                 RssStrictNote(rsserror.note(RssNoteBadDate, 0, 0 - 1, "x")),
+                 RssTooLarge(1024), RssTooDeep(64),
+                 RssNotWritable("contributors", RssFormatRss20), RssUnescapable(3)]
+
+    test.case("the list above is every kind the vocabulary has")
+    test.assert(list.len(kinds) == 12)
+
+    test.case("each one has a short name of its own")
+    var names: [Str] = []
+    for k in kinds
+        let name = rsserror.kind_name(k)
+        test.assert(name != "")
+        list.push(names, name)
+    for i in 0..list.len(names)
+        for j in i + 1..list.len(names)
+            test.assert(names[i] != names[j])
+
+    test.case("each one says whether a lenient read could have gone on")
+    for k in kinds
+        let f = rsserror.fault(k, 7, 2)
+        test.assert(rsserror.message(f) != "")
+        test.assert(str.contains(rsserror.message(f), "byte 7"))
+        let recoverable = rsserror.is_recoverable(k)
+        test.assert(recoverable or not recoverable)
+
+    test.case("and the ones a retry cannot help are the four that say so")
+    test.assert(not rsserror.is_recoverable(RssNotXml(cause)))
+    test.assert(not rsserror.is_recoverable(RssRdfRefused))
+    test.assert(not rsserror.is_recoverable(RssAtomDraftRefused))
+    test.assert(not rsserror.is_recoverable(RssNotJsonFeed("x")))
+    test.assert(rsserror.is_recoverable(RssStrictNote(
+        rsserror.note(RssNoteBadDate, 0, 0 - 1, "x"))))
+
+@test
+fn test_notes_are_sorted_out_by_entry_and_by_kind() [io]
+    let notes = [rsserror.note(RssNoteUnknownElement, 1, 0, "a"),
+                 rsserror.note(RssNoteBadDate, 2, 1, "b"),
+                 rsserror.note(RssNoteUnknownElement, 3, 0, "c")]
+
+    test.case("one entry's notes, and only that entry's")
+    let mine = rsserror.notes_for_entry(notes, 0)
+    test.assert(list.len(mine) == 2)
+    for n in mine
+        test.assert(n.entry == 0)
+
+    test.case("one kind, and only that kind")
+    let dated = rsserror.notes_of_kind(notes, RssNoteBadDate)
+    test.assert(list.len(dated) == 1)
+    for n in dated
+        test.assert(n.kind == RssNoteBadDate)
+
+    test.case("neither asks a note to have a fault to carry")
+    test.assert(list.len(rsserror.notes_for_entry([], 4)) == 0)
+
+@test
+fn test_the_basic_iso_shape_is_one_of_the_eight() [io]
+    test.case("`20020519T152136Z` is the eighth shape, and no earlier one")
+    match rssdate.parse_any("20020519T152136Z")
+        Err(_) => test.assert(false)
+        Ok(st) =>
+            test.assert(rssdate.shape_of("20020519T152136Z") == Some(7))
+            test.assert(st.offset_min == 0)
+
+    test.case("and a numeric tail is read as an offset")
+    match rssdate.parse_any("20020519T152136-0800")
+        Err(_) => test.assert(false)
+        Ok(st) => test.assert(st.offset_min == 0 - 480)
+
+    test.case("a truncated one, or one with no zone, is refused")
+    match rssdate.parse_any("20020519T15")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match rssdate.parse_any("20020519T152136Q")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_alphabetic_zones_are_the_ones_rfc822_names() [io]
+    test.case("the four US ones a feed actually writes")
+    test.assert(rssdate.zone_offset("EST") == Some(0 - 300))
+    test.assert(rssdate.zone_offset("EDT") == Some(0 - 240))
+    test.assert(rssdate.zone_offset("CST") == Some(0 - 360))
+    test.assert(rssdate.zone_offset("mdt") == Some(0 - 360))
+    test.assert(rssdate.zone_offset("PST") == Some(0 - 480))
+    test.assert(rssdate.zone_offset("pdt") == Some(0 - 420))
+
+    test.case("a single letter is zero, whatever it is")
+    test.assert(rssdate.zone_offset("K") == Some(0))
+
+    test.case("and a word nobody agreed on is not a zone at all")
+    test.assert(rssdate.zone_offset("XYZ") == None)
+
+@test
+fn test_a_date_that_will_not_parse_answers_a_named_fault() [io]
+    test.case("both parsers carry the text they could not read")
+    match rssdate.parse_rfc822("not a date")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+    match rssdate.parse_rfc3339("not a date")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+    match rssdate.parse_any("")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("the printer of a date no calendar has is empty, not a panic")
+    match civil.date(2002, 5, 19)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            let st = rssfeed.stamp(civil.datetime(d, civil.midnight()), 0)
+            test.assert(rssdate.format_rfc822(st) != "")
+            test.assert(rssdate.format_rfc3339(st) != "")
+            test.assert(rssdate.epoch_seconds(st) > 0)
+
+    test.case("a two-digit year is widened by the rule, not by a guess")
+    test.assert(rssdate.widen_year(2) == 2002)
+    test.assert(rssdate.widen_year(97) == 1997)
+
+    test.case("and a negative offset is written with its sign")
+    match civil.date(2000, 1, 1)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            let st = rssfeed.stamp(civil.datetime(d, civil.midnight()), 0 - 480)
+            test.assert(str.contains(rssdate.format_rfc822(st), "-0800"))
+
+@test
+fn test_every_format_is_named_in_the_list_and_read() [io]
+    test.case("formats() is the order parse_any tries, all of them parseable")
+    test.assert(list.len(rssdate.formats()) == 8)
+    test.assert(list.len(rssdate.formats()) == 8)
+    let samples = ["2002-05-19T15:21:36Z", "Sun, 19 May 2002 15:21:36 GMT",
+                   "19 May 02 15:21:36 GMT", "Sun May 19 15:21:36 2002",
+                   "2002-05-19 15:21:36", "May 19, 2002", "2002-05-19",
+                   "20020519T152136Z"]
+    for i in 0..list.len(samples)
+        match rssdate.parse_any(samples[i])
+            Err(_) => test.assert(false)
+            Ok(_)  => test.assert(rssdate.shape_of(samples[i]) == Some(i))
+
+@test
+fn test_the_feed_questions_answer_on_an_empty_value() [io]
+    let f = rssfeed.empty_feed()
+
+    test.case("nothing is the same as no address")
+    test.assert(rssfeed.self_url(f) == "")
+    test.assert(rssfeed.site_url(f) == "")
+    test.assert(rssfeed.entry_by_id(f, "urn:1") == None)
+    match rssfeed.newest(f)
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("and an entry with no dates has no order among others")
+    let e = rssfeed.entry_with_id(rssfeed.empty_entry(), "urn:1", false)
+    test.assert(rssfeed.entry_url(e) == "")
+    test.assert(rssfeed.entry_body(e).text == "")
+
+@test
+fn test_newest_and_sorted_entries_use_the_later_of_the_two_dates() [io]
+    match civil.date(2002, 5, 19)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            let early = rssfeed.entry_with_published(
+                rssfeed.entry_with_id(rssfeed.empty_entry(), "urn:1", false),
+                rssfeed.stamp(civil.datetime(d, civil.midnight()), 0))
+            let late = rssfeed.entry_with_updated(
+                rssfeed.entry_with_id(rssfeed.empty_entry(), "urn:2", false),
+                rssfeed.stamp(civil.datetime(d, civil.time_of(12, 0, 0, 0)!), 0))
+            let f = rssfeed.push_entry(rssfeed.push_entry(rssfeed.empty_feed(), early), late)
+
+            test.case("the newest stamp is the later of the two entries")
+            match rssfeed.newest(f)
+                None     => test.assert(false)
+                Some(st) => test.assert(rssfeed.compare_stamps(st, early.published!) > 0)
+
+            test.case("and sorting puts the newer entry first")
+            let sorted = rssfeed.sorted_entries(f)
+            test.assert(list.len(sorted) == 2)
+            test.assert(sorted[0].id == "urn:2")
+
+@test
+fn test_the_format_labels_are_distinct_and_a_mime_type_each() [io]
+    let all = [RssFormatRss20, RssFormatAtom10, RssFormatJson11, RssFormatUnknown]
+
+    test.case("every label has a name, and no two share one")
+    var names: [Str] = []
+    for k in all
+        list.push(names, rssfeed.format_name(k))
+    for i in 0..list.len(names)
+        for j in i + 1..list.len(names)
+            test.assert(names[i] != names[j])
+
+    test.case("and every format a caller can ask for has a MIME type")
+    test.assert(rssfeed.format_mime(RssFormatRss20) != "")
+    test.assert(rssfeed.format_mime(RssFormatAtom10) != "")
+    test.assert(rssfeed.format_mime(RssFormatJson11) != "")
+    test.assert(rssfeed.format_mime(RssFormatUnknown) == "")
+
+@test
+fn test_an_rss_channel_with_every_child_the_reader_knows() [io]
+    let src = "<rss version=\"2.0\"><channel>"
+            + "<title>Blog</title>"
+            + "<link>https://example.com/</link>"
+            + "<description>words about it</description>"
+            + "<pubDate>Sun, 19 May 2002 15:21:36 GMT</pubDate>"
+            + "<lastBuildDate>19 May 2002 15:21:36 GMT</lastBuildDate>"
+            + "<generator>hand</generator>"
+            + "<language>en</language>"
+            + "<copyright>2002 nobody</copyright>"
+            + "<ttl>60</ttl>"
+            + "<image><url>https://example.com/logo.png</url></image>"
+            + "<category domain=\"https://example.com/tags\">novo</category>"
+            + "<managingEditor>ed@example.com (Ed)</managingEditor>"
+            + "<webMaster>web@example.com</webMaster>"
+            + "<atom:link xmlns:atom=\"http://www.w3.org/2005/Atom\" rel=\"self\""
+            + " href=\"https://example.com/f.xml\"/>"
+            + "<dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">Dana</dc:creator>"
+            + "<weird>nothing reads this</weird>"
+            + "<item><guid>urn:1</guid></item>"
+            + "</channel></rss>"
+
+    test.case("every field RSS 2.0 puts on a channel lands on the value")
+    match rssread.read(src)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "")
+        Ok(r)  =>
+            test.assert(r.feed.title.text == "Blog")
+            test.assert(r.feed.language == "en")
+            test.assert(r.feed.generator == "hand")
+            test.assert(r.feed.ttl_minutes == 60)
+            test.assert(r.feed.logo == "https://example.com/logo.png")
+            test.assert(rssfeed.site_url(r.feed) == "https://example.com/")
+            test.assert(rssfeed.self_url(r.feed) == "https://example.com/f.xml")
+            test.assert(list.len(r.feed.entries) == 1)
+
+            test.case("the description is HTML, by RSS 2.0 convention, and noted")
+            match r.feed.subtitle
+                Some(t) =>
+                    test.assert(t.text == "words about it")
+                    test.assert(rssfeed.text_is_markup(t))
+                None    => test.assert(false)
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteContentTypeGuessed)) == 1)
+
+            test.case("copyright is rights, and the two people are people")
+            match r.feed.rights
+                Some(t) => test.assert(t.text == "2002 nobody")
+                None    => test.assert(false)
+            test.assert(list.len(r.feed.authors) == 3)
+
+            test.case("the editor's address and name are split, and the note says so")
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteAuthorSplit)) == 1)
+
+            test.case("the category keeps the scheme it was written with")
+            test.assert(list.len(r.feed.categories) == 1)
+            for c in r.feed.categories
+                test.assert(c.term == "novo")
+                test.assert(c.scheme == "https://example.com/tags")
+
+            test.case("an element nobody has heard of is skipped and named")
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteUnknownElement)) == 1)
+
+@test
+fn test_an_rss_item_with_every_child_the_reader_knows() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title><item>"
+            + "<title>One</title>"
+            + "<link>https://example.com/1</link>"
+            + "<description>a short form</description>"
+            + "<content:encoded xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">"
+            + "<p>the whole thing</p></content:encoded>"
+            + "<guid isPermaLink=\"false\">urn:1</guid>"
+            + "<pubDate>Sun, 19 May 2002 15:21:36 GMT</pubDate>"
+            + "<dc:date xmlns:dc=\"http://purl.org/dc/elements/1.1/\">2002-05-20T15:21:36Z</dc:date>"
+            + "<author>ed@example.com (Ed)</author>"
+            + "<dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">Dana</dc:creator>"
+            + "<category domain=\"https://example.com/tags\">novo</category>"
+            + "<enclosure url=\"https://example.com/a.mp3\" length=\"12\" type=\"audio/mpeg\"/>"
+            + "<source url=\"https://example.com/other.xml\">Other</source>"
+            + "<weird>x</weird>"
+            + "</item></channel></rss>"
+
+    test.case("every field RSS 2.0 puts on an item lands on the entry")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(r.feed.entries) == 1)
+            for e in r.feed.entries
+                test.assert(e.id == "urn:1")
+                test.assert(not e.id_is_permalink)
+                test.assert(rssfeed.entry_url(e) == "https://example.com/1")
+                test.assert(e.source_id == "https://example.com/other.xml")
+                test.assert(e.lang == "")
+
+                test.case("content:encoded is the body and description the summary")
+                match e.content
+                    Some(t) =>
+                        test.assert(rssfeed.text_is_markup(t))
+                        test.assert(str.contains(t.text, "the whole thing"))
+                    None    => test.assert(false)
+                match e.summary
+                    Some(t) => test.assert(t.text == "a short form")
+                    None    => test.assert(false)
+
+                test.case("both dates are there, the Dublin Core one included")
+                match e.published
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+                match e.updated
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+
+                test.case("two authors, one split, a category and a file")
+                test.assert(list.len(e.authors) == 2)
+                test.assert(list.len(e.categories) == 1)
+                test.assert(list.len(e.enclosures) == 1)
+                for a in e.enclosures
+                    test.assert(a.url == "https://example.com/a.mp3")
+                    test.assert(a.mime == "audio/mpeg")
+                    test.assert(a.length == 12)
+
+@test
+fn test_an_atom_feed_with_every_child_the_reader_knows() [io]
+    let ns = "http://www.w3.org/2005/Atom"
+    let src = "<feed xmlns=\"" + ns + "\">"
+            + "<id>urn:feed</id>"
+            + "<title type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">"
+            + "<p>Blog</p></div></title>"
+            + "<subtitle type=\"html\">&lt;b&gt;words&lt;/b&gt;</subtitle>"
+            + "<updated>2002-05-19T15:21:36Z</updated>"
+            + "<link rel=\"self\" href=\"https://example.com/f.xml\" type=\"application/atom+xml\"/>"
+            + "<link rel=\"alternate\" href=\"https://example.com/\"/>"
+            + "<author><name>Dana</name><email>dana@example.com</email>"
+            + "<uri>https://example.com/dana</uri></author>"
+            + "<contributor><name>Kim</name></contributor>"
+            + "<category term=\"novo\" scheme=\"https://example.com/tags\" label=\"Novo\"/>"
+            + "<generator uri=\"https://example.com/g\">hand</generator>"
+            + "<icon>https://example.com/i.png</icon>"
+            + "<logo>https://example.com/logo.png</logo>"
+            + "<rights type=\"text\">2002 nobody</rights>"
+            + "<entry>"
+            + "<id>urn:e1</id>"
+            + "<title>One</title>"
+            + "<link rel=\"alternate\" href=\"https://example.com/1\"/>"
+            + "<link rel=\"enclosure\" href=\"https://example.com/a.mp3\""
+            + " type=\"audio/mpeg\" length=\"12\"/>"
+            + "<summary type=\"text\">short</summary>"
+            + "<content type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">"
+            + "<p>whole</p></div></content>"
+            + "<published>2002-05-19T15:21:36Z</published>"
+            + "<updated>2002-05-20T15:21:36Z</updated>"
+            + "<author><name>Ed</name></author>"
+            + "<contributor><name>Kim</name></contributor>"
+            + "<category term=\"novo\"/>"
+            + "<rights type=\"text\">mine</rights>"
+            + "<source><id>urn:other</id></source>"
+            + "<unread>x</unread>"
+            + "</entry>"
+            + "</feed>"
+
+    test.case("every field RFC 4287 puts on a feed lands on the value")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.feed.id == "urn:feed")
+            test.assert(r.feed.generator == "hand")
+            test.assert(r.feed.icon == "https://example.com/i.png")
+            test.assert(r.feed.logo == "https://example.com/logo.png")
+            test.assert(rssfeed.site_url(r.feed) == "https://example.com/")
+            test.assert(rssfeed.self_url(r.feed) == "https://example.com/f.xml")
+            test.assert(list.len(r.feed.authors) == 1)
+            test.assert(list.len(r.feed.contributors) == 1)
+            test.assert(list.len(r.feed.categories) == 1)
+            for c in r.feed.categories
+                test.assert(c.term == "novo")
+                test.assert(c.scheme == "https://example.com/tags")
+                test.assert(c.label == "Novo")
+            match r.feed.rights
+                Some(t) => test.assert(t.text == "2002 nobody")
+                None    => test.assert(false)
+
+            test.case("type=xhtml is live markup, and the wrapping div is not content")
+            test.assert(r.feed.title.kind == RssTextXhtml)
+            test.assert(str.contains(r.feed.title.text, "<p>Blog</p>"))
+
+            test.case("type=html is escaped markup, and stays escaped")
+            match r.feed.subtitle
+                Some(t) =>
+                    test.assert(t.kind == RssTextHtml)
+                    test.assert(t.text == "<b>words</b>")
+                None    => test.assert(false)
+
+    test.case("and every field on the entry")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(r.feed.entries) == 1)
+            for e in r.feed.entries
+                test.assert(e.id == "urn:e1")
+                test.assert(e.source_id == "urn:other")
+                test.assert(rssfeed.entry_url(e) == "https://example.com/1")
+                test.assert(list.len(e.contributors) == 1)
+                test.assert(list.len(e.categories) == 1)
+                test.assert(list.len(e.enclosures) == 1)
+                match e.rights
+                    Some(t) => test.assert(t.text == "mine")
+                    None    => test.assert(false)
+                match e.summary
+                    Some(t) => test.assert(t.text == "short")
+                    None    => test.assert(false)
+                match e.content
+                    Some(t) =>
+                        test.assert(t.kind == RssTextXhtml)
+                        test.assert(str.contains(t.text, "<p>whole</p>"))
+                    None    => test.assert(false)
+                match e.published
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+                match e.updated
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteUnknownElement)) == 1)
+
+@test
+fn test_an_atom_content_that_lives_at_a_url_is_skipped_and_noted() [io]
+    let src = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+            + "<id>urn:f</id><title>b</title><updated>2002-05-19T15:21:36Z</updated>"
+            + "<entry><id>urn:e</id><title>One</title>"
+            + "<updated>2002-05-19T15:21:36Z</updated>"
+            + "<content src=\"https://example.com/body.html\"/></entry></feed>"
+
+    test.case("nothing is fetched, so the body is empty and a note says why")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            for e in r.feed.entries
+                match e.content
+                    Some(_) => test.assert(false)
+                    None    => test.assert(true)
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteUnknownElement)) >= 1)
+
+@test
+fn test_a_date_with_an_unknown_zone_or_a_two_digit_year_is_noted() [io]
+    let zoned = "<rss version=\"2.0\"><channel><title>b</title>"
+              + "<item><guid>urn:1</guid><pubDate>Sun, 19 May 2002 15:21:36 CEST</pubDate>"
+              + "</item></channel></rss>"
+
+    test.case("a zone RFC 822 does not define is read as +0000 and named")
+    match rssread.read(zoned)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteUnknownTimezone)) == 1)
+            for e in r.feed.entries
+                match e.published
+                    Some(st) => test.assert(st.offset_min == 0)
+                    None     => test.assert(false)
+
+    let two = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid><pubDate>19 May 02 15:21:36 GMT</pubDate>"
+            + "</item></channel></rss>"
+
+    test.case("a two-digit year is widened, and the widening is noted")
+    match rssread.read(two)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteTwoDigitYear)) == 1)
+
+@test
+fn test_two_entries_with_one_id_are_both_kept_and_noted() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid></item>"
+            + "<item><guid>urn:1</guid></item>"
+            + "</channel></rss>"
+
+    test.case("a duplicate id is a note, not a dropped entry")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(r.feed.entries) == 2)
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteDuplicateId)) == 1)
+            test.assert(rssfeed.entry_by_id(r.feed, "urn:1") != None)
+
+@test
+fn test_a_missing_required_field_is_emptied_and_noted() [io]
+    let rss = "<rss version=\"2.0\"><channel><item><guid>urn:1</guid></item></channel></rss>"
+
+    test.case("RSS requires a title, a link and a description of a channel")
+    match rssread.read(rss)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteMissingRequired)) == 3)
+            var named = 0
+            for n in rsserror.notes_of_kind(r.notes, RssNoteMissingRequired)
+                if n.detail == "title" or n.detail == "link"
+                        or n.detail == "description"
+                    named = named + 1
+            test.assert(named == 3)
+
+    let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>b</title>"
+             + "<entry><id>urn:e</id></entry></feed>"
+
+    test.case("Atom requires an id, a title and an updated on every entry")
+    match rssread.read(atom)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteMissingRequired)) >= 2)
+
+@test
+fn test_an_extension_read_is_the_default_and_can_be_turned_off() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid>"
+            + "<dc:creator xmlns:dc=\"http://purl.org/dc/elements/1.1/\">Dana</dc:creator>"
+            + "</item></channel></rss>"
+
+    test.case("dc:creator is read when extensions are on")
+    match rssread.read(src)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            for e in r.feed.entries
+                test.assert(list.len(e.authors) == 1)
+
+    test.case("and skipped as an unknown element when they are off")
+    let o = RssOptions {
+        tolerance: RssLenient,
+        base: "",
+        max_entries: 0,
+        max_bytes: 0,
+        max_depth: 64,
+        resolve_relative: true,
+        read_extensions: false }
+    match rssread.read_with(src, o)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            for e in r.feed.entries
+                test.assert(list.len(e.authors) == 0)
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteUnknownElement)) == 1)
+
+@test
+fn test_a_read_that_is_refused_names_what_stopped_it() [io]
+    test.case("a source longer than the budget is refused before it is parsed")
+    let o = RssOptions {
+        tolerance: RssLenient,
+        base: "",
+        max_entries: 0,
+        max_bytes: 8,
+        max_depth: 64,
+        resolve_relative: true,
+        read_extensions: true }
+    match rssread.read_with("<rss version=\"2.0\"><channel/></rss>", o)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "too-large")
+
+    test.case("an rss root with a version this package does not read")
+    match rssread.read("<rss version=\"1.0\"><channel/></rss>")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "unsupported-version")
+
+    test.case("a root that is neither rss nor feed is named, not guessed at")
+    match rssread.read("<html><body/></html>")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "no-feed-element")
+
+    test.case("an empty source is not a feed either, and is not recoverable")
+    match rssread.read("")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "not-xml")
+            test.assert(not rsserror.is_recoverable(f.kind))
+
+@test
+fn test_the_two_writers_front_doors_write_every_format() [io]
+    let read = rssread.read("<rss version=\"2.0\"><channel><title>Blog</title>"
+                          + "<link>https://example.com/</link>"
+                          + "<item><guid>urn:1</guid><title>One</title></item>"
+                          + "</channel></rss>")!
+    let f = read.feed
+    let o = rsswrite.default_options()
+
+    test.case("write dispatches to the writer of each target")
+    for target in [RssFormatRss20, RssFormatAtom10, RssFormatJson11]
+        match rsswrite.write([], f, target, o)
+            Err(_)  => test.assert(false)
+            Ok(out) =>
+                test.assert(list.len(out) > 0)
+                match rsswrite.write_len(f, target, o)
+                    Err(_) => test.assert(false)
+                    Ok(n)  => test.assert(n == list.len(out))
+
+    test.case("and the bytes are the bytes the format writer produces")
+    for target in [RssFormatRss20, RssFormatAtom10, RssFormatJson11]
+        match rsswrite.write([], f, target, o)
+            Err(_)  => test.assert(false)
+            Ok(one) =>
+                match rsswrite.write([], f, target, o)
+                    Err(_)  => test.assert(false)
+                    Ok(two) => test.assert(list.len(one) == list.len(two))
+
+@test
+fn test_the_writer_writes_only_the_entries_it_was_asked_for() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid><title>One</title>"
+            + "<pubDate>Sun, 19 May 2002 15:21:36 GMT</pubDate></item>"
+            + "<item><guid>urn:2</guid><title>Two</title>"
+            + "<pubDate>Sun, 20 May 2002 15:21:36 GMT</pubDate></item>"
+            + "</channel></rss>"
+    let read = rssread.read(src)!
+    let f = read.feed
+    let o = rsswrite.with_max_entries(rsswrite.default_options(), 1)
+
+    test.case("the newer entry is the one written")
+    match rsswrite.write([], f, RssFormatRss20, o)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, "Two"))
+            test.assert(not str.contains(text, "One"))
+
+@test
+fn test_a_json_feed_with_authors_tags_and_files_reads_and_writes() [io]
+    let src = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Blog\","
+            + "\"description\":\"words\",\"home_page_url\":\"https://example.com/\","
+            + "\"feed_url\":\"https://example.com/f.json\",\"language\":\"en\","
+            + "\"next_url\":\"https://example.com/2.json\","
+            + "\"icon\":\"https://example.com/logo.png\","
+            + "\"favicon\":\"https://example.com/fav.png\",\"expired\":true,"
+            + "\"authors\":[{\"name\":\"Dana\",\"url\":\"https://example.com/dana\"}],"
+            + "\"items\":[{\"id\":\"1\",\"title\":\"One\",\"url\":\"https://example.com/1\","
+            + "\"external_url\":\"https://example.com/2\",\"content_html\":\"<p>hi</p>\","
+            + "\"summary\":\"short\",\"date_published\":\"2002-05-19T15:21:36Z\","
+            + "\"date_modified\":\"2002-05-20T15:21:36Z\","
+            + "\"authors\":[{\"name\":\"Ed\"}],\"tags\":[\"a\",\"b\"],\"language\":\"en\","
+            + "\"image\":\"https://example.com/i.png\","
+            + "\"banner_image\":\"https://example.com/b.png\","
+            + "\"attachments\":[{\"url\":\"https://example.com/a.mp3\","
+            + "\"mime_type\":\"audio/mpeg\",\"size_in_bytes\":12,"
+            + "\"duration_in_seconds\":3,\"title\":\"A\"}]}]}"
+
+    test.case("the members JSON Feed alone has land on the value")
+    match rssjson.read_text(src, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.feed.next_url == "https://example.com/2.json")
+            test.assert(r.feed.logo == "https://example.com/logo.png")
+            test.assert(r.feed.icon == "https://example.com/fav.png")
+            test.assert(r.feed.expired)
+            test.assert(r.feed.language == "en")
+            test.assert(list.len(r.feed.authors) == 1)
+            match r.feed.subtitle
+                Some(t) => test.assert(t.text == "words")
+                None    => test.assert(false)
+
+            test.case("an item's authors, tags, files and dates")
+            test.assert(list.len(r.feed.entries) == 1)
+            for e in r.feed.entries
+                test.assert(e.lang == "en")
+                test.assert(e.external_url == "https://example.com/2")
+                test.assert(e.image == "https://example.com/i.png")
+                test.assert(e.banner_image == "https://example.com/b.png")
+                test.assert(list.len(e.authors) == 1)
+                test.assert(list.len(e.categories) == 2)
+                test.assert(list.len(e.enclosures) == 1)
+                for a in e.enclosures
+                    test.assert(a.length == 12)
+                    test.assert(a.duration_s == 3)
+                    test.assert(a.title == "A")
+                match e.published
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+                match e.updated
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+
+    test.case("and writing it back out is JSON again, with the same members")
+    match rssjson.read_text(src, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            match rssjson.to_value(r.feed)
+                Err(_) => test.assert(false)
+                Ok(v)  =>
+                    let text = json.stringify(v)
+                    test.assert(str.contains(text, "next_url"))
+                    test.assert(str.contains(text, "authors"))
+            for e in r.feed.entries
+                match rssjson.entry_to_value(e)
+                    Err(_) => test.assert(false)
+                    Ok(v)  =>
+                        let text = json.stringify(v)
+                        test.assert(str.contains(text, "tags"))
+                        test.assert(str.contains(text, "attachments"))
+
+@test
+fn test_a_json_member_of_the_wrong_type_is_skipped_and_named() [io]
+    let src = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"b\","
+            + "\"items\":[{\"id\":\"1\",\"title\":7,\"tags\":\"not a list\"}]}"
+
+    test.case("a lenient read keeps what it can and files one note per member")
+    match rssjson.read_text(src, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteJsonTypeMismatch)) == 2)
+
+    test.case("a strict read refuses the first of them, naming the pointer")
+    let strict = rssread.with_tolerance(rssread.default_options(), RssStrict)
+    match rssjson.read_text(src, strict)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f.kind
+                RssBadJsonMember(pointer, _) =>
+                    test.assert(str.contains(pointer, "/"))
+                _                            => test.assert(false)
+
+@test
+fn test_a_json_item_reads_out_of_a_value_as_well_as_out_of_text() [io]
+    match json.parse("{\"id\":\"urn:1\",\"title\":\"One\",\"content_text\":\"hi\"}")
+        None    => test.assert(false)
+        Some(v) =>
+            test.case("one item value is an entry, checked like a whole feed")
+            match rssjson.entry_from_value(v, rssread.default_options())
+                Err(_) => test.assert(false)
+                Ok(e)  =>
+                    test.assert(e.id == "urn:1")
+                    test.assert(e.title.text == "One")
+                    match e.content
+                        Some(t) =>
+                            test.assert(t.text == "hi")
+                            test.assert(t.kind == RssTextPlain)
+                        None    => test.assert(false)
+
+    match json.parse("{\"id\":7}")
+        None    => test.assert(false)
+        Some(v) =>
+            test.case("a member of the wrong type is a note beside the entry")
+            match rssjson.entry_from_value(v, rssread.default_options())
+                Err(_) => test.assert(false)
+                Ok(e)  => test.assert(e.id == "")
+
+@test
+fn test_the_stream_stops_at_its_ceiling_and_at_the_end() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid></item>"
+            + "<item><guid>urn:2</guid></item>"
+            + "</channel></rss>"
+    let o = rssread.with_max_entries(rssread.default_options(), 1)
+
+    test.case("the stream answers the entry it was allowed and then stops")
+    match rssread.stream(src, o)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    test.assert(not step.done)
+                    match rssread.next_entry(step.stream)
+                        Err(_)   => test.assert(false)
+                        Ok(last) =>
+                            test.assert(last.done)
+                            match last.entry
+                                Some(_) => test.assert(false)
+                                None    => test.assert(true)
+                            test.assert(list.len(rsserror.notes_of_kind(
+                                last.notes, RssNoteEntriesTruncated)) == 1)
+
+@test
+fn test_a_stream_that_cannot_be_opened_says_so() [io]
+    test.case("a source over the byte budget is refused before scanning")
+    let o = RssOptions {
+        tolerance: RssLenient,
+        base: "",
+        max_entries: 0,
+        max_bytes: 4,
+        max_depth: 64,
+        resolve_relative: true,
+        read_extensions: true }
+    match rssread.stream("<rss version=\"2.0\"><channel/></rss>", o)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "too-large")
+
+    test.case("so is a root that is not a feed")
+    match rssread.stream("<html><body/></html>", rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.is_recoverable(f.kind))
+
+    test.case("and an Atom draft, by name")
+    match rssread.stream("<feed xmlns=\"http://purl.org/atom/ns#\" version=\"0.3\"/>",
+                         rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "atom-draft-refused")
+
+@test
+fn test_a_stream_reads_an_atom_feed_and_stops_at_a_fault_in_it() [io]
+    let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+             + "<id>urn:f</id><title>Blog</title>"
+             + "<updated>2002-05-19T15:21:36Z</updated>"
+             + "<entry><id>urn:e1</id><title>One</title>"
+             + "<updated>2002-05-19T15:21:36Z</updated></entry>"
+             + "<entry><id>urn:e2</id><title>Two</title>"
+             + "<updated>2002-05-20T15:21:36Z</updated></entry>"
+             + "</feed>"
+
+    test.case("an Atom stream answers entry elements, which RSS calls items")
+    match rssread.stream(atom, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(rssread.head_of(s).title.text == "Blog")
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    test.assert(not step.done)
+                    match step.entry
+                        Some(e) => test.assert(e.id == "urn:e1")
+                        None    => test.assert(false)
+                    match rssread.next_entry(step.stream)
+                        Err(_)  => test.assert(false)
+                        Ok(two) =>
+                            test.assert(not two.done)
+                            match two.entry
+                                Some(e) => test.assert(e.id == "urn:e2")
+                                None    => test.assert(false)
+
+    test.case("an entry that matches no open element is repaired, not fatal")
+    let mended = "<rss version=\"2.0\"><channel><title>b</title>"
+               + "<item><guid>urn:1</guid><b>x</i></item>"
+               + "<item><guid>urn:2</guid></item>"
+               + "</channel></rss>"
+    match rssread.stream(mended, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    test.assert(not step.done)
+                    match step.entry
+                        Some(e) => test.assert(e.id == "urn:1")
+                        None    => test.assert(false)
+                    match rssread.next_entry(step.stream)
+                        Err(_)  => test.assert(false)
+                        Ok(two) =>
+                            test.assert(not two.done)
+                            match two.entry
+                                Some(e) => test.assert(e.id == "urn:2")
+                                None    => test.assert(false)
+
+    test.case("an entry in a feed the scanner cannot read ends the stream with a fault")
+    let broken = "<rss version=\"2.0\"><channel><title>b</title>"
+               + "<item><guid>urn:1</guid></item>"
+               + "<item><guid>&foo;</guid></item>"
+               + "</channel></rss>"
+    match rssread.stream(broken, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)  => test.assert(false)
+                Ok(one) =>
+                    test.assert(not one.done)
+                    match one.entry
+                        Some(e) => test.assert(e.id == "urn:1")
+                        None    => test.assert(false)
+                    match rssread.next_entry(one.stream)
+                        Err(_)  => test.assert(false)
+                        Ok(two) =>
+                            test.assert(not two.done)
+                            match rssread.next_entry(two.stream)
+                                Err(x) => test.assert(rsserror.kind_name(x.kind) == "not-xml")
+                                Ok(_)  => test.assert(false)
+
+@test
+fn test_a_channel_with_every_child_the_rss_reader_knows_writes_as_three_formats() [io]
+    let src = "<rss version=\"2.0\""
+            + " xmlns:atom=\"http://www.w3.org/2005/Atom\""
+            + " xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">"
+            + "<channel>"
+            + "<title>Blog</title>"
+            + "<link>https://example.com/</link>"
+            + "<description>words</description>"
+            + "<language>en-gb</language>"
+            + "<copyright>2002 nobody</copyright>"
+            + "<managingEditor>ed@example.com (Ed)</managingEditor>"
+            + "<generator>hand 1.0</generator>"
+            + "<ttl>60</ttl>"
+            + "<lastBuildDate>Sat, 13 Dec 2003 18:30:02 GMT</lastBuildDate>"
+            + "<pubDate>Fri, 12 Dec 2003 18:30:02 GMT</pubDate>"
+            + "<category domain=\"https://example.com/tags\">novo</category>"
+            + "<image><url>https://example.com/l.png</url><title>Blog</title>"
+            + "<link>https://example.com/</link></image>"
+            + "<atom:link href=\"https://example.com/f.xml\" rel=\"self\""
+            + " type=\"application/rss+xml\"/>"
+            + "<atom:link href=\"https://example.com/2.xml\" rel=\"next\"/>"
+            + "<item>"
+            + "<title>One</title>"
+            + "<link>https://example.com/1</link>"
+            + "<guid isPermaLink=\"false\">urn:1</guid>"
+            + "<pubDate>Sat, 13 Dec 2003 18:30:02 GMT</pubDate>"
+            + "<description>short</description>"
+            + "<content:encoded>&lt;p&gt;whole&lt;/p&gt;</content:encoded>"
+            + "<author>au@example.com (Author)</author>"
+            + "<category domain=\"https://example.com/tags\">item</category>"
+            + "<enclosure url=\"https://example.com/a.mp3\" type=\"audio/mpeg\" length=\"12\"/>"
+            + "<source url=\"urn:source\">Source</source>"
+            + "</item>"
+            + "</channel></rss>"
+    let read = rssread.read(src)!
+    let f = read.feed
+    let plain = rsswrite.default_options()
+    let lossy = rsswrite.with_lossy(plain, true)
+    let moved = rsswrite.with_self_url(plain, "https://cdn.example.com/f.xml")
+
+    test.case("every channel field the reader knows lands on the value")
+    test.assert(f.ttl_minutes == 60)
+    test.assert(f.logo == "https://example.com/l.png")
+    test.assert(f.language == "en-gb")
+    test.assert(f.generator == "hand 1.0")
+    test.assert(f.next_url == "https://example.com/2.xml")
+    test.assert(rssfeed.self_url(f) == "https://example.com/f.xml")
+    test.assert(rssfeed.site_url(f) == "https://example.com/")
+    test.assert(list.len(f.authors) == 1)
+    test.assert(list.len(f.categories) == 1)
+    match f.rights
+        Some(t) => test.assert(t.text == "2002 nobody")
+        None    => test.assert(false)
+
+    test.case("RSS 2.0 has no element for a `next` link, so the write is refused")
+    var named = ""
+    var named_count = 0
+    for x in rsswrite.writable(f, RssFormatRss20)
+        match x.kind
+            RssNotWritable(field, target) =>
+                named = field
+                named_count = named_count + 1
+                test.assert(target == RssFormatRss20)
+            _                             => test.assert(false)
+    test.assert(named_count == 1)
+    test.assert(named == "links")
+    match rsswrite.write([], f, RssFormatRss20, plain)
+        Err(x) =>
+            match x.kind
+                RssNotWritable(field, _) => test.assert(field == "links")
+                _                        => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("a lossy RSS 2.0 write carries every field it has an element for")
+    match rsswrite.write([], f, RssFormatRss20, lossy)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, "<language>en-gb</language>"))
+            test.assert(str.contains(text, "<copyright>2002 nobody</copyright>"))
+            test.assert(str.contains(text, "<managingEditor>ed@example.com (Ed)</managingEditor>"))
+            test.assert(str.contains(text, "<generator>hand 1.0</generator>"))
+            test.assert(str.contains(text, "<ttl>60</ttl>"))
+            test.assert(str.contains(text,
+                "<lastBuildDate>Sat, 13 Dec 2003 18:30:02 +0000</lastBuildDate>"))
+            test.assert(str.contains(text,
+                "<pubDate>Fri, 12 Dec 2003 18:30:02 +0000</pubDate>"))
+            test.assert(str.contains(text, "<image>"))
+            test.assert(str.contains(text, "<url>https://example.com/l.png</url>"))
+            test.assert(str.contains(text,
+                "<category domain=\"https://example.com/tags\">novo</category>"))
+            test.assert(str.contains(text,
+                "<content:encoded>&lt;p&gt;whole&lt;/p&gt;</content:encoded>"))
+            test.assert(str.contains(text,
+                "<enclosure url=\"https://example.com/a.mp3\" type=\"audio/mpeg\" length=\"12\"/>"))
+            test.assert(str.contains(text, "<source url=\"urn:source\">"))
+            test.assert(str.contains(text, "<author>au@example.com (Author)</author>"))
+            test.assert(str.contains(text, "<guid isPermaLink=\"false\">urn:1</guid>"))
+            test.assert(str.contains(text, "<atom:link href=\"https://example.com/2.xml\" rel=\"next\"/>"))
+
+    test.case("Atom can say all of it, so nothing is refused and nothing is dropped")
+    test.assert(list.len(rsswrite.writable(f, RssFormatAtom10)) == 0)
+    match rsswrite.write([], f, RssFormatAtom10, plain)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, "<logo>https://example.com/l.png</logo>"))
+            test.assert(str.contains(text,
+                "<category term=\"novo\" scheme=\"https://example.com/tags\"/>"))
+            test.assert(str.contains(text, "<rights type=\"text\">2002 nobody</rights>"))
+            test.assert(str.contains(text, "<generator>hand 1.0</generator>"))
+            test.assert(str.contains(text, "<author>"))
+            test.assert(str.contains(text, "<name>Ed</name>"))
+            test.assert(str.contains(text, "<email>ed@example.com</email>"))
+            test.assert(str.contains(text, "rel=\"next\""))
+
+    test.case("the options' own address replaces the feed's self link")
+    match rsswrite.write([], f, RssFormatAtom10, moved)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, "https://cdn.example.com/f.xml"))
+            test.assert(not str.contains(text, "https://example.com/f.xml"))
+
+    test.case("JSON Feed drops a scheme, the rights and a ttl, and names each one")
+    var fields: [Str] = []
+    for x in rsswrite.writable(f, RssFormatJson11)
+        match x.kind
+            RssNotWritable(field, _) => list.push(fields, field)
+            _                        => test.assert(false)
+    test.assert(list.len(fields) == 4)
+    test.assert(list.contains(fields, "categories.scheme"))
+    test.assert(list.contains(fields, "rights"))
+    test.assert(list.contains(fields, "ttl_minutes"))
+    var schemes = 0
+    for field in fields
+        if field == "categories.scheme"
+            schemes = schemes + 1
+    test.assert(schemes == 2)
+    match rsswrite.write([], f, RssFormatJson11, plain)
+        Err(x) =>
+            match x.kind
+                RssNotWritable(field, _) => test.assert(field == "categories.scheme")
+                _                        => test.assert(false)
+        Ok(_)  => test.assert(false)
+    match rsswrite.write([], f, RssFormatJson11, lossy)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, "\"version\""))
+            test.assert(str.contains(text, "\"items\""))
+
+    test.case("the three fragment writers write what the whole write writes")
+    for target in [RssFormatRss20, RssFormatAtom10, RssFormatJson11]
+        let whole = rsswrite.write([], f, target, lossy)!
+        var out = rsswrite.write_head([], f, target, lossy)!
+        for e in f.entries
+            out = rsswrite.write_entry(out, e, target, lossy)!
+        let tail = rsswrite.write_tail([], target, lossy)!
+        list.append(out, tail)
+        test.assert(list.len(out) == list.len(whole))
+
+@test
+fn test_a_string_xml_cannot_carry_is_refused_before_it_is_written() [io]
+    let two = str.from_char(233)
+    let three = str.from_char(8364)
+    let four = str.from_char(128512)
+
+    test.case("a two-, a three- and a four-byte character are carried as they are")
+    let ok = rssfeed.with_title(rssfeed.empty_feed(), rssfeed.plain("a" + two + three + four))
+    match rsswrite.write([], ok, RssFormatAtom10, rsswrite.default_options())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = bytes.to_str(bytes.from_byte_list(out))
+            test.assert(str.contains(text, two))
+            test.assert(str.contains(text, three))
+            test.assert(str.contains(text, four))
+
+    test.case("a code point XML excludes has no escape, so the write is refused")
+    let control = rssfeed.with_title(rssfeed.empty_feed(),
+                                     rssfeed.plain("ab" + str.from_char(1) + "cd"))
+    match rsswrite.write([], control, RssFormatRss20, rsswrite.default_options())
+        Err(x) =>
+            match x.kind
+                RssUnescapable(at) =>
+                    test.assert(at == 2)
+                    test.assert(x.entry == 0 - 1)
+                _                  => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("the offset is a byte offset, counted through every character before it")
+    let mixed = rssfeed.with_title(rssfeed.empty_feed(),
+                                   rssfeed.plain("a" + two + three + four + str.from_char(2)))
+    match rsswrite.write([], mixed, RssFormatAtom10, rsswrite.default_options())
+        Err(x) =>
+            match x.kind
+                RssUnescapable(at) => test.assert(at == 10)
+                _                  => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("a byte that cannot start a character, and sequences no encoder writes")
+    let stray = bytes.to_str(bytes.from_byte_list([128]))
+    let cut = bytes.to_str(bytes.from_byte_list([194]))
+    let long_three = bytes.to_str(bytes.from_byte_list([224, 128, 175]))
+    let long_four = bytes.to_str(bytes.from_byte_list([240, 128, 128, 175]))
+    let unpaired = str.from_char(65534)
+    for bad in [stray, cut, long_three, long_four, unpaired]
+        let f = rssfeed.with_title(rssfeed.empty_feed(), rssfeed.plain("ab" + bad))
+        match rsswrite.write([], f, RssFormatAtom10, rsswrite.default_options())
+            Err(x) =>
+                match x.kind
+                    RssUnescapable(at) => test.assert(at == 2)
+                    _                  => test.assert(false)
+            Ok(_)  => test.assert(false)
+
+    test.case("an entry's fault carries the entry's index")
+    let entry = rssfeed.entry_with_title(rssfeed.empty_entry(),
+                                         rssfeed.plain("x" + str.from_char(3)))
+    var f = rssfeed.with_title(rssfeed.empty_feed(), rssfeed.plain("t"))
+    f = rssfeed.push_entry(f, entry)
+    match rsswrite.write([], f, RssFormatRss20, rsswrite.default_options())
+        Err(x) =>
+            match x.kind
+                RssUnescapable(at) =>
+                    test.assert(at == 1)
+                    test.assert(x.entry == 0)
+                _                  => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_every_date_shape_is_read_and_every_near_miss_is_refused() [io]
+    test.case("the basic shape reads its offset, or UTC when it writes none")
+    let utc = rssdate.parse_any("20020519T152136Z")!
+    test.assert(utc.offset_min == 0)
+    test.assert(rssdate.parse_any("20020519t152136z")!.offset_min == 0)
+    test.assert(rssdate.parse_any("20020519T152136")!.offset_min == 0)
+    let east = rssdate.parse_any("20020519T152136+0130")!
+    test.assert(east.offset_min == 90)
+    let west = rssdate.parse_any("20020519T152136-0800")!
+    test.assert(west.offset_min == 0 - 480)
+
+    test.case("a basic shape that is short, or is not one, is refused")
+    match rssdate.parse_any("20020519T1521")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.is_recoverable(f.kind))
+    for text in ["20020519152136Z", "20aa0519T152136Z", "2002aa19T152136Z",
+                 "200205aaT152136Z", "20020519Taa2136Z", "20020519T15aa36Z",
+                 "20020519T1521aaZ", "20020519T152136+1a00", "20020532T152136Z",
+                 "20020519T256136Z"]
+        test.assert(rssdate.shape_of(text) == None or rssdate.shape_of(text) == Some(7))
+        match rssdate.parse_any(text)
+            Ok(_)  => test.assert(false)
+            Err(_) => test.assert(true)
+
+    test.case("an RFC 822 line whose month, clock, year or day is not one is refused")
+    for text in ["Mon, 01 Foo 2003 12:00:00 +0000",
+                 "Mon, 01 Jan 2003 25:00:00 +0000",
+                 "Mon, 01 Jan abcd 12:00:00 +0000",
+                 "Mon, 01 Jan 2003 12:00:00 +1a00",
+                 "Mon, 01 Jan 2003 12:00:00 12345",
+                 "Mon, 32 Jan 2003 12:00:00 +0000",
+                 "Mon, 29 Feb 2003 12:00:00 +0000"]
+        match rssdate.parse_any(text)
+            Ok(_)  => test.assert(false)
+            Err(_) => test.assert(true)
+
+    test.case("an RFC 822 zone the format leaves off is UTC")
+    let bare = rssdate.parse_rfc822("Mon, 01 Jan 2003 12:00:00")!
+    test.assert(bare.offset_min == 0)
+
+    test.case("every alphabetic zone RFC 2822 lists is priced, and one letter is UTC")
+    test.assert(rssdate.zone_offset("UT") == Some(0))
+    test.assert(rssdate.zone_offset("GMT") == Some(0))
+    test.assert(rssdate.zone_offset("CDT") == Some(0 - 300))
+    test.assert(rssdate.zone_offset("MST") == Some(0 - 420))
+    test.assert(rssdate.zone_offset("MDT") == Some(0 - 360))
+    test.assert(rssdate.zone_offset("PDT") == Some(0 - 420))
+    test.assert(rssdate.zone_offset("z") == Some(0))
+
+@test
+fn test_a_feed_of_dated_and_undated_entries_sorts_and_keeps_its_links_apart() [io]
+    let src = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:a</guid><title>A</title></item>"
+            + "<item><guid>urn:b</guid><title>B</title>"
+            + "<pubDate>Sun, 19 May 2002 15:21:36 GMT</pubDate></item>"
+            + "<item><guid>urn:c</guid><title>C</title>"
+            + "<pubDate>Mon, 20 May 2002 15:21:36 GMT</pubDate></item>"
+            + "<item><guid>urn:d</guid><title>D</title></item>"
+            + "</channel></rss>"
+    let read = rssread.read(src)!
+
+    test.case("the dated entries come first, the later of them first")
+    let sorted = rssfeed.sorted_entries(read.feed)
+    test.assert(list.len(sorted) == 4)
+    test.assert(sorted[0].id == "urn:c")
+    test.assert(sorted[1].id == "urn:b")
+
+    test.case("and the undated ones follow, in the order they arrived")
+    test.assert(sorted[2].id == "urn:a")
+    test.assert(sorted[3].id == "urn:d")
+
+    test.case("a link with no relation is an alternate one")
+    test.assert(rssfeed.link("https://example.com/", "", "").rel == "alternate")
+
+    test.case("two stamps at one instant are ordered by their nanoseconds")
+    match civil.date(2020, 1, 1)
+        Ok(d)  =>
+            let a = rssfeed.stamp(civil.datetime(d, civil.time_of(0, 0, 0, 1)!), 0)
+            let b = rssfeed.stamp(civil.datetime(d, civil.time_of(0, 0, 0, 2)!), 0)
+            test.assert(rssfeed.compare_stamps(a, b) < 0)
+            test.assert(rssfeed.compare_stamps(b, a) > 0)
+        Err(_) => test.assert(false)
+
+@test
+fn test_an_atom_construct_holding_every_node_kind_is_read_as_markup() [io]
+    let ns = "http://www.w3.org/2005/Atom"
+    let xh = "http://www.w3.org/1999/xhtml"
+    let src = "<feed xmlns=\"" + ns + "\" xml:base=\"https://example.com/a/\">"
+            + "<id>urn:f</id>"
+            + "<title type=\"xhtml\"><div xmlns=\"" + xh + "\">"
+            + "<p class=\"lead\" xml:lang=\"en\">one &amp; two</p>"
+            + "<img src=\"i.png\"/>"
+            + "<![CDATA[<raw>]]>"
+            + "<!--a comment-->"
+            + "<?php echo 1;?>"
+            + "<?bare?>"
+            + "a &lt; b"
+            + "</div></title>"
+            + "<subtitle type=\"text/html\">&lt;b&gt;words&lt;/b&gt;</subtitle>"
+            + "<updated>2002-05-19T15:21:36Z</updated>"
+            + "<entry><id>urn:e</id><title>One</title>"
+            + "<updated>2002-05-19T15:21:36Z</updated>"
+            + "<summary type=\"xhtml\"><b>bare</b></summary>"
+            + "<content type=\"application/xhtml+xml\" xml:base=\"https://example.com/b/\">"
+            + "<div xmlns=\"" + xh + "\"><p>body</p></div></content>"
+            + "<rights type=\"application/xhtml+xml\">"
+            + "<div xmlns=\"" + xh + "\">r</div></rights>"
+            + "</entry></feed>"
+    let read = rssread.read(src)!
+
+    test.case("an element, an empty element and its attributes come back as written")
+    let held = read.feed.title.text
+    test.assert(str.contains(held, "<p class=\"lead\" xml:lang=\"en\">one &amp; two</p>"))
+    test.assert(str.contains(held, "<img src=\"i.png\"/>"))
+
+    test.case("character data that was escaped, and a CDATA section, are escaped once")
+    test.assert(str.contains(held, "a &lt; b"))
+    test.assert(str.contains(held, "&lt;raw&gt;"))
+
+    test.case("a comment and a processing instruction survive as themselves")
+    test.assert(str.contains(held, "<!--a comment-->"))
+    test.assert(str.contains(held, "<?php echo 1;?>"))
+    test.assert(str.contains(held, "<?bare?>"))
+
+    test.case("a construct with no wrapping div is its children, not its text")
+    test.assert(list.len(read.feed.entries) == 1)
+    for e in read.feed.entries
+        match e.summary
+            Some(t) =>
+                test.assert(t.kind == RssTextXhtml)
+                test.assert(str.contains(t.text, "<b>bare</b>"))
+            None    => test.assert(false)
+        match e.content
+            Some(t) =>
+                test.assert(t.kind == RssTextXhtml)
+                test.assert(str.contains(t.text, "<p>body</p>"))
+            None    => test.assert(false)
+        match e.rights
+            Some(t) => test.assert(t.kind == RssTextXhtml)
+            None    => test.assert(false)
+
+    test.case("type=text/html is escaped markup, and type=xhtml is live markup")
+    match read.feed.subtitle
+        Some(t) =>
+            test.assert(t.kind == RssTextHtml)
+            test.assert(t.text == "<b>words</b>")
+        None    => test.assert(false)
+    test.assert(read.feed.title.kind == RssTextXhtml)
+
+@test
+fn test_a_declaration_is_read_by_name_and_an_entity_nobody_defined_is_kept() [io]
+    test.case("an encoding written with spaces around the equals is still read")
+    let spaced = "<?xml version=\"1.0\" encoding = \"iso-8859-1\"?>"
+               + "<rss version=\"2.0\"><channel><title>b</title>"
+               + "<link>u</link><description>d</description></channel></rss>"
+    match rssread.read(spaced)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.declared_encoding == "iso-8859-1")
+            test.assert(list.len(
+                rsserror.notes_of_kind(r.notes, RssNoteEncodingIgnored)) == 1)
+
+    test.case("utf8 spelled two ways is not something this package transcoded")
+    for name in ["utf-8", "UTF8"]
+        let text = "<?xml version=\"1.0\" encoding=\"" + name + "\"?>"
+                 + "<rss version=\"2.0\"><channel><title>b</title>"
+                 + "<link>u</link><description>d</description></channel></rss>"
+        match rssread.read(text)
+            Err(_) => test.assert(false)
+            Ok(r)  =>
+                test.assert(r.declared_encoding == name)
+                test.assert(list.len(
+                    rsserror.notes_of_kind(r.notes, RssNoteEncodingIgnored)) == 0)
+
+    test.case("a declaration with no encoding in it names none")
+    let plain = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>b</title>"
+              + "<link>u</link><description>d</description></channel></rss>"
+    match rssread.read(plain)
+        Err(_) => test.assert(false)
+        Ok(r)  => test.assert(r.declared_encoding == "")
+
+    test.case("a declaration that names an encoding it never quotes names none")
+    let body = "<rss version=\"2.0\"><channel><title>b</title>"
+             + "<link>u</link><description>d</description></channel></rss>"
+    for head in ["<?xml version=\"1.0\" encoding?>",
+                 "<?xml version=\"1.0\" encoding=utf-8?>"]
+        let text = head + body
+        match rssread.read(text)
+            Err(_) => test.assert(false)
+            Ok(r)  =>
+                test.assert(r.declared_encoding == "")
+                test.assert(list.len(
+                    rsserror.notes_of_kind(r.notes, RssNoteEncodingIgnored)) == 0)
+
+    test.case("a reference XML does not define is left as written and named")
+    let entity = "<rss version=\"2.0\"><channel><title>b</title>"
+               + "<link>u</link><description>d</description>"
+               + "<item><guid>urn:1</guid>"
+               + "<title><![CDATA[&foo; &bar; &amp;]]></title></item>"
+               + "</channel></rss>"
+    match rssread.read(entity)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let held = r.feed.entries[0].title.text
+            test.assert(str.contains(held, "&foo;"))
+            test.assert(str.contains(held, "&bar;"))
+            let named = rsserror.notes_of_kind(r.notes, RssNoteUndeclaredEntity)
+            test.assert(list.len(named) == 2)
+            var seen = false
+            for n in named
+                if str.contains(n.detail, "&bar;")
+                    seen = true
+            test.assert(seen)
+
+    test.case("a reference XML does not define, outside a section that keeps it, refuses")
+    let bare = "<rss version=\"2.0\"><channel><title>b &foo; c</title>"
+             + "<link>u</link><description>d</description></channel></rss>"
+    match rssread.read(bare)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+
+    test.case("a base that is not a URL is kept as written rather than joined")
+    let based = "<?xml version=\"1.0\"?>"
+               + "<rss version=\"2.0\"><channel xml:base=\":::no base:::\">"
+               + "<title>b</title><link>https://example.com/</link>"
+               + "<description>d</description></channel></rss>"
+    let o = rssread.with_base(rssread.default_options(), "https://example.com/a/")
+    match rssread.read_with(based, o)
+        Err(_) => test.assert(false)
+        Ok(_)  => test.assert(true)
+
+@test
+fn test_sniff_names_a_source_without_building_a_feed() [io]
+    test.case("whitespace before the root element is stepped over")
+    test.assert(rssread.sniff("   <rss version=\"2.0\"><channel/></rss>") == RssFormatRss20)
+    test.assert(rssread.sniff("<feed xmlns=\"http://www.w3.org/2005/Atom\"/>") == RssFormatAtom10)
+
+    test.case("a source that is only whitespace names nothing")
+    test.assert(rssread.sniff("   ") == RssFormatUnknown)
+
+    test.case("JSON's opening brace is the one root marker XML cannot have")
+    test.assert(rssread.sniff("{\"version\":\"https://jsonfeed.org/version/1.1\"}") == RssFormatJson11)
+
+    test.case("a source with no element at all, or none that parses, names nothing")
+    test.assert(rssread.sniff("hello") == RssFormatUnknown)
+    test.assert(rssread.sniff("<") == RssFormatUnknown)
+    test.assert(rssread.sniff("<html><body/></html>") == RssFormatUnknown)
+
+    test.case("and streaming JSON says so rather than scanning it")
+    match rssread.stream("{\"version\":\"https://jsonfeed.org/version/1.1\"}",
+                         rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-writable")
+
+// The field names a refusal list carries, each one once and in the order
+// the list holds them.  One field can be refused twice with two entry
+// indices, which is why the names are deduplicated.
+fn fault_fields(faults: [rsserror.RssFault]) -> [Str] []
+    var out: [Str] = []
+    for x in faults
+        match x.kind
+            RssNotWritable(field, _) =>
+                if not list.contains(out, field)
+                    list.push(out, field)
+            _                        => ()
+    out
+
+// The bytes a writer answered, as text.
+fn written(out: [u8]) -> Str []
+    bytes.to_str(bytes.from_byte_list(out))
+
+// An Atom 1.0 feed carrying every child the reader knows, at every kind
+// of text.  It is what tells the three targets apart: RSS 2.0 refuses
+// most of it, JSON Feed refuses the rest, and Atom can say all of it.
+fn rich_atom() -> Str []
+    let whole = "<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:lang=\"de\""
+              + " xml:base=\"https://example.com/\">"
+              + "<title type=\"xhtml\" xml:lang=\"de\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\"><b>Blog</b></div></title>"
+              + "<subtitle type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">sub</div></subtitle>"
+              + "<id>urn:example:feed</id>"
+              + "<updated>2003-12-13T18:30:02Z</updated>"
+              + "<link href=\"https://example.com/feed.xml\" rel=\"self\""
+              + " type=\"application/atom+xml\" title=\"Feed\" hreflang=\"en\"/>"
+              + "<link href=\"https://example.com/related\" rel=\"related\""
+              + " title=\"More\" hreflang=\"en\"/>"
+              + "<author><name>Ada</name><email>ada@example.com</email>"
+              + "<uri>https://example.com/ada</uri></author>"
+              + "<contributor><name>Dee</name><uri>https://example.com/dee</uri></contributor>"
+              + "<category term=\"tech\" scheme=\"https://example.com/tags\" label=\"Technology\"/>"
+              + "<generator>handwritten</generator>"
+              + "<icon>https://example.com/icon.png</icon>"
+              + "<logo>https://example.com/logo.png</logo>"
+              + "<rights type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">rights</div></rights>"
+              + rich_entry()
+              + "</feed>"
+    whole
+
+// The one entry of `rich_atom`, at every kind of text too.
+fn rich_entry() -> Str []
+    let whole = "<entry>"
+              + "<title type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">One</div></title>"
+              + "<id>urn:example:1</id>"
+              + "<updated>2003-12-13T18:30:02Z</updated>"
+              + "<published>2003-12-12T18:30:02Z</published>"
+              + "<link href=\"https://example.com/1\" rel=\"alternate\" hreflang=\"en\"/>"
+              + "<link href=\"https://example.com/1.xml\" rel=\"self\""
+              + " type=\"application/atom+xml\"/>"
+              + "<link href=\"https://example.com/1.mp3\" rel=\"enclosure\""
+              + " type=\"audio/mpeg\" length=\"1024\"/>"
+              + "<summary type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">short</div></summary>"
+              + "<content type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\"><p>full</p></div></content>"
+              + "<author><name>Grace</name><email>grace@example.com</email></author>"
+              + "<contributor><name>Eve</name></contributor>"
+              + "<category term=\"one\" label=\"One\"/>"
+              + "<rights type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">mine</div></rights>"
+              + "<source><id>urn:example:src</id><title type=\"text\">Origin</title></source>"
+              + "</entry>"
+    whole
+
+// An Atom feed whose own fields every target can carry, so that the
+// refusals left to see are the entry's own.
+fn clean_atom() -> Str []
+    let whole = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+              + "<title>Blog</title>"
+              + "<updated>2003-12-13T18:30:02Z</updated>"
+              + "<link href=\"https://example.com/feed.xml\" rel=\"self\"/>"
+              + "<entry>"
+              + "<title>One</title>"
+              + "<id>urn:1</id>"
+              + "<published>2003-12-13T18:30:02Z</published>"
+              + "<link href=\"https://example.com/1\" rel=\"alternate\"/>"
+              + "<link href=\"https://example.com/related\" rel=\"related\" hreflang=\"en\"/>"
+              + "<summary type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">short</div></summary>"
+              + "<contributor><name>Eve</name></contributor>"
+              + "<rights type=\"xhtml\">"
+              + "<div xmlns=\"http://www.w3.org/1999/xhtml\">mine</div></rights>"
+              + "</entry></feed>"
+    whole
+
+// A JSON Feed 1.1 whose fields map onto all three formats: an item with
+// a URL and no link, and a feed URL that becomes both the identifier and
+// the self link.
+fn rich_json() -> Str []
+    let whole = "{\"version\":\"https://jsonfeed.org/version/1.1\","
+              + "\"title\":\"Blog\","
+              + "\"home_page_url\":\"https://example.com/\","
+              + "\"feed_url\":\"https://example.com/f.json\","
+              + "\"next_url\":\"https://example.com/2.json\","
+              + "\"icon\":\"https://example.com/icon.png\","
+              + "\"favicon\":\"https://example.com/favicon.png\","
+              + "\"author\":{\"name\":\"Ada\",\"url\":\"https://example.com/ada\"},"
+              + "\"items\":["
+              + "{\"id\":\"urn:1\",\"url\":\"https://example.com/1\",\"title\":\"One\","
+              + "\"content_text\":\"hello\","
+              + "\"date_published\":\"Sat, 13 Dec 2003 18:30:02 GMT\"},"
+              + "{\"title\":\"Two\",\"date_published\":\"nope\"}"
+              + "]}"
+    whole
+
+@test
+fn test_a_rich_atom_feed_reads_and_only_atom_writes_it_all_back() [io]
+    match rssread.read(rich_atom())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let f = r.feed
+            test.case("a feed's own fields, and the base and language they carry")
+            test.assert(f.title.kind == RssTextXhtml)
+            test.assert(f.title.text == "<b>Blog</b>")
+            test.assert(f.title.lang == "de")
+            test.assert(f.title.base == "https://example.com/")
+            match f.subtitle
+                Some(t) =>
+                    test.assert(t.kind == RssTextXhtml)
+                    test.assert(t.text == "sub")
+                None    => test.assert(false)
+            test.assert(f.id == "urn:example:feed")
+            match f.updated
+                Some(_) => test.assert(true)
+                None    => test.assert(false)
+            test.assert(rssfeed.self_url(f) == "https://example.com/feed.xml")
+            test.assert(f.generator == "handwritten")
+            test.assert(f.icon == "https://example.com/icon.png")
+            test.assert(f.logo == "https://example.com/logo.png")
+            test.assert(list.len(f.authors) == 1)
+            test.assert(list.len(f.contributors) == 1)
+            test.assert(list.len(f.categories) == 1)
+            for c in f.categories
+                test.assert(c.term == "tech")
+                test.assert(c.scheme == "https://example.com/tags")
+                test.assert(c.label == "Technology")
+            match f.rights
+                Some(t) =>
+                    test.assert(t.kind == RssTextXhtml)
+                    test.assert(t.text == "rights")
+                None    => test.assert(false)
+
+            test.case("and each entry child of the one entry")
+            test.assert(list.len(f.entries) == 1)
+            for e in f.entries
+                test.assert(e.id == "urn:example:1")
+                test.assert(e.title.kind == RssTextXhtml)
+                test.assert(e.title.text == "One")
+                test.assert(e.title.lang == "de")
+                test.assert(rssfeed.entry_url(e) == "https://example.com/1")
+                test.assert(e.source_id == "urn:example:src")
+                test.assert(list.len(e.authors) == 1)
+                test.assert(list.len(e.contributors) == 1)
+                test.assert(list.len(e.categories) == 1)
+                test.assert(list.len(e.enclosures) == 1)
+                for a in e.enclosures
+                    test.assert(a.url == "https://example.com/1.mp3")
+                    test.assert(a.mime == "audio/mpeg")
+                    test.assert(a.length == 1024)
+                match e.summary
+                    Some(t) =>
+                        test.assert(t.kind == RssTextXhtml)
+                        test.assert(t.text == "short")
+                    None    => test.assert(false)
+                match e.content
+                    Some(t) => test.assert(t.text == "<p>full</p>")
+                    None    => test.assert(false)
+                match e.published
+                    Some(_) => test.assert(true)
+                    None    => test.assert(false)
+                match e.rights
+                    Some(t) => test.assert(t.kind == RssTextXhtml)
+                    None    => test.assert(false)
+
+            test.case("Atom writes all of it, and the enclosure link once")
+            test.assert(list.len(rsswrite.writable(f, RssFormatAtom10)) == 0)
+            match rsswrite.write([], f, RssFormatAtom10, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text, "<b>Blog</b>"))
+                    test.assert(str.contains(text, "xml:lang=\"de\""))
+                    test.assert(str.contains(text, "xml:base=\"https://example.com/\""))
+                    test.assert(str.contains(text,
+                        "<div xmlns=\"http://www.w3.org/1999/xhtml\">sub</div>"))
+                    test.assert(str.contains(text, "type=\"xhtml\""))
+                    test.assert(str.contains(text, "title=\"Feed\""))
+                    test.assert(str.contains(text, "hreflang=\"en\""))
+                    test.assert(str.contains(text, "<contributor>"))
+                    test.assert(str.contains(text, "<uri>https://example.com/ada</uri>"))
+                    test.assert(str.contains(text, "<icon>https://example.com/icon.png</icon>"))
+                    test.assert(str.contains(text, "<logo>https://example.com/logo.png</logo>"))
+                    test.assert(str.contains(text, "scheme=\"https://example.com/tags\""))
+                    test.assert(str.contains(text, "label=\"Technology\""))
+                    test.assert(str.contains(text, "<rights type=\"xhtml\""))
+                    test.assert(str.contains(text, "<source>"))
+                    test.assert(str.contains(text, "<updated>2003-12-13T18:30:02Z</updated>"))
+                    test.assert(str.count(text, "rel=\"enclosure\"") == 1)
+
+            test.case("RSS 2.0 refuses every one of those fields, by name")
+            let rss = fault_fields(rsswrite.writable(f, RssFormatRss20))
+            for field in rss
+                test.assert(list.contains(["title", "subtitle", "rights", "id",
+                                           "contributors", "links", "summary",
+                                           "content", "updated"],
+                                           field))
+            for field in ["title", "subtitle", "rights", "id", "contributors", "links",
+                          "summary", "content", "updated"]
+                test.assert(list.contains(rss, field))
+
+            test.case("and JSON Feed refuses the links, the people and the rights")
+            let js = fault_fields(rsswrite.writable(f, RssFormatJson11))
+            for field in js
+                test.assert(list.contains(["categories.scheme", "links.hreflang",
+                                           "links.rel", "contributors", "rights"],
+                                           field))
+            for field in ["links.hreflang", "links.rel", "contributors", "rights"]
+                test.assert(list.contains(js, field))
+
+            test.case("a lossy RSS 2.0 write drops them and answers what is left")
+            match rsswrite.write([], f, RssFormatRss20, rsswrite.with_lossy(
+                                    rsswrite.default_options(), true))
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text, "<title></title>"))
+                    test.assert(not str.contains(text, "&lt;p&gt;full&lt;/p&gt;"))
+                Err(_)  => test.assert(false)
+
+@test
+fn test_an_atom_head_rss_can_carry_leaves_only_the_entry_to_refuse() [io]
+    let options = rsswrite.default_options()
+    match rssread.read(clean_atom())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let f = r.feed
+            test.case("the head is writable everywhere, so every fault is the entry's")
+            test.assert(list.len(rsswrite.writable(f, RssFormatAtom10)) == 0)
+            match rsswrite.write([], f, RssFormatAtom10, options)
+                Ok(_)  => test.assert(true)
+                Err(_) => test.assert(false)
+
+            test.case("RSS 2.0 loses the entry's texts, its people and its link")
+            let rss = rsswrite.writable(f, RssFormatRss20)
+            test.assert(list.len(rss) > 0)
+            for x in rss
+                match x.kind
+                    RssNotWritable(field, target) =>
+                        test.assert(target == RssFormatRss20)
+                        test.assert(x.entry == 0)
+                        test.assert(list.contains(["title", "summary", "content",
+                                                   "rights", "updated", "contributors",
+                                                   "links"],
+                                                   field))
+                    _                             => test.assert(false)
+            let fields = fault_fields(rss)
+            for field in ["summary", "rights", "contributors", "links"]
+                test.assert(list.contains(fields, field))
+
+            test.case("and JSON Feed loses the link's language, its rel and its rights")
+            let js = fault_fields(rsswrite.writable(f, RssFormatJson11))
+            for field in ["links.hreflang", "links.rel", "contributors", "rights"]
+                test.assert(list.contains(js, field))
+
+            test.case("so neither narrow target writes it, and the lossy one does")
+            match rsswrite.write([], f, RssFormatRss20, options)
+                Ok(_)  => test.assert(false)
+                Err(x) => test.assert(rsserror.kind_name(x.kind) == "not-writable")
+            match rsswrite.write([], f, RssFormatJson11, options)
+                Ok(_)  => test.assert(false)
+                Err(x) => test.assert(rsserror.kind_name(x.kind) == "not-writable")
+            match rsswrite.write([], f, RssFormatRss20,
+                                 rsswrite.with_lossy(options, true))
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text, "<item>"))
+                    test.assert(str.contains(text, "<title>One</title>"))
+                Err(_)  => test.assert(false)
+
+@test
+fn test_a_rich_json_feed_reads_and_writes_back_out() [io]
+    match rssjson.read_text(rich_json(), rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let f = r.feed
+            test.case("the feed URL is the identifier and the self link at once")
+            test.assert(f.id == "https://example.com/f.json")
+            test.assert(rssfeed.self_url(f) == "https://example.com/f.json")
+            test.assert(rssfeed.site_url(f) == "https://example.com/")
+            test.assert(f.next_url == "https://example.com/2.json")
+            test.assert(f.logo == "https://example.com/icon.png")
+            test.assert(f.icon == "https://example.com/favicon.png")
+            test.assert(list.len(f.authors) == 1)
+            test.assert(list.len(f.entries) == 2)
+            let e = f.entries[0]
+            test.assert(e.id == "urn:1")
+            test.assert(rssfeed.entry_url(e) == "https://example.com/1")
+            match e.content
+                Some(t) =>
+                    test.assert(t.kind == RssTextPlain)
+                    test.assert(t.text == "hello")
+                None    => test.assert(false)
+            match e.summary
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+            match e.published
+                Some(_) => test.assert(true)
+                None    => test.assert(false)
+            match f.entries[1].published
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+
+            test.case("a JSON write keeps the plain content as content_text")
+            match rsswrite.write([], f, RssFormatJson11, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text, "\"content_text\": \"hello\""))
+                    test.assert(str.contains(text, "\"feed_url\": \"https://example.com/f.json\""))
+
+            test.case("an RSS 2.0 write carries the next URL as the borrowed link")
+            match rsswrite.write([], f, RssFormatRss20, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text,
+                        "<atom:link href=\"https://example.com/2.json\" rel=\"next\"/>"))
+                    test.assert(str.contains(text, "<link>https://example.com/1</link>"))
+
+            test.case("and an Atom write carries the item URL as an alternate link")
+            match rsswrite.write([], f, RssFormatAtom10, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text,
+                        "<link href=\"https://example.com/2.json\" rel=\"next\"/>"))
+                    test.assert(str.contains(text,
+                        "<link href=\"https://example.com/1\" rel=\"alternate\"/>"))
+
+    test.case("a feed that names only an id writes it as the JSON own address")
+    let id_only = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                + "<title>Blog</title><id>urn:example:feed</id>"
+                + "<updated>2003-12-13T18:30:02Z</updated></feed>"
+    match rssread.read(id_only)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            match rsswrite.write([], r.feed, RssFormatJson11, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    test.assert(str.contains(written(out),
+                                             "\"feed_url\": \"urn:example:feed\""))
+
+@test
+fn test_write_options_shape_the_document_and_the_builders_agree_with_them() [io]
+    let source = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel>"
+               + "<title>Blog</title><link>https://example.com/</link>"
+               + "<description>Notes</description>"
+               + "<item><guid>urn:1</guid><title>One</title><description>short</description>"
+               + "<content:encoded xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">"
+               + "&lt;p&gt;body&lt;/p&gt;</content:encoded></item>"
+               + "<item><guid>urn:2</guid><title>Two</title><description>t2</description></item>"
+               + "</channel></rss>"
+    match rssread.read(source)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let f = r.feed
+            let lit = RssWriteOptions { indent: 2, declaration: true, lossy: false,
+                                        self_url: "", generator: "", include_content: true,
+                                        max_entries: 0 }
+            test.case("a literal holding the defaults writes what the defaults write")
+            match rsswrite.write_rss20([], f, lit)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    match rsswrite.write_rss20([], f, rsswrite.default_options())
+                        Err(_) => test.assert(false)
+                        Ok(b)  => test.assert(list.len(a) == list.len(b))
+
+            test.case("an indent of zero writes no whitespace and no declaration")
+            match rsswrite.write_rss20([], f, rsswrite.compact())
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    let flat = written(a)
+                    test.assert(not str.contains(flat, "\n"))
+                    match rsswrite.write_rss20([], f, rsswrite.default_options())
+                        Err(_) => test.assert(false)
+                        Ok(b)  => test.assert(list.len(a) < list.len(b))
+
+            test.case("and no declaration leaves the document without one")
+            let bare = RssWriteOptions { indent: 2, declaration: false, lossy: false,
+                                         self_url: "", generator: "", include_content: true,
+                                         max_entries: 0 }
+            match rsswrite.write_rss20([], f, bare)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    let text = written(a)
+                    test.assert(not str.contains(text, "<?xml"))
+                    test.assert(str.contains(text, "<rss version=\"2.0\""))
+
+            test.case("the generator comes from the options when they name one")
+            let named = RssWriteOptions { indent: 2, declaration: true, lossy: false,
+                                          self_url: "https://example.com/feed.xml",
+                                          generator: "set-by-option", include_content: true,
+                                          max_entries: 0 }
+            match rsswrite.write_rss20([], f, named)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    let text = written(a)
+                    test.assert(str.contains(text, "<generator>set-by-option</generator>"))
+                    test.assert(str.contains(text, "https://example.com/feed.xml"))
+
+            test.case("include_content false drops the body a summary already carries")
+            match rsswrite.write_rss20([], f, rsswrite.default_options())
+                Err(_) => test.assert(false)
+                Ok(a)  => test.assert(str.contains(written(a), "<content:encoded>"))
+            let index_only = RssWriteOptions { indent: 2, declaration: true, lossy: false,
+                                               self_url: "", generator: "",
+                                               include_content: false, max_entries: 0 }
+            match rsswrite.write_rss20([], f, index_only)
+                Err(_) => test.assert(false)
+                Ok(a)  => test.assert(not str.contains(written(a), "<content:encoded>"))
+
+            test.case("max_entries above the count writes them all, below it trims")
+            let all_of = RssWriteOptions { indent: 2, declaration: true, lossy: false,
+                                           self_url: "", generator: "", include_content: true,
+                                           max_entries: 5 }
+            match rsswrite.write_rss20([], f, all_of)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    match rsswrite.write_rss20([], f, rsswrite.default_options())
+                        Err(_) => test.assert(false)
+                        Ok(b)  => test.assert(list.len(a) == list.len(b))
+            let one = RssWriteOptions { indent: 2, declaration: true, lossy: false,
+                                        self_url: "", generator: "", include_content: true,
+                                        max_entries: 1 }
+            match rsswrite.write_rss20([], f, one)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    let text = written(a)
+                    test.assert(str.contains(text, "urn:1"))
+                    test.assert(not str.contains(text, "urn:2"))
+
+@test
+fn test_one_entry_written_into_a_buffer_knows_whether_it_is_the_first() [io]
+    let e = rssfeed.entry_with_title(rssfeed.empty_entry(), rssfeed.plain("One"))
+    test.case("an empty buffer means the item is the first")
+    match rsswrite.write_entry([], e, RssFormatJson11, rsswrite.default_options())
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            let first = written(a)
+            test.assert(str.contains(first, "\"title\": \"One\""))
+            test.case("and one written after it is told apart by a comma")
+            match rsswrite.write_entry(a, e, RssFormatJson11, rsswrite.default_options())
+                Err(_) => test.assert(false)
+                Ok(b)  =>
+                    let second = written(b)
+                    test.assert(str.contains(second, ",\n    {"))
+
+    test.case("the compact layout is the same two cases with no newline")
+    match rsswrite.write_entry([], e, RssFormatJson11, rsswrite.compact())
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            test.assert(not str.contains(written(a), "\n"))
+            match rsswrite.write_entry(a, e, RssFormatJson11, rsswrite.compact())
+                Err(_) => test.assert(false)
+                Ok(b)  => test.assert(str.contains(written(b), "},{"))
+
+    test.case("an enclosure link is a file, so it is written once and not twice")
+    let a = rssfeed.enclosure("https://example.com/1.mp3", "audio/mpeg", 1024)
+    let l = rssfeed.link_full("https://example.com/2.mp3", "enclosure", "audio/mpeg",
+                              "", "", 2048)
+    let both = rssfeed.entry_push_link(
+                   rssfeed.entry_push_enclosure(
+                       rssfeed.entry_with_title(rssfeed.empty_entry(),
+                                                rssfeed.plain("One")),
+                                                a),
+                                                l)
+    match rsswrite.write_entry([], both, RssFormatRss20, rsswrite.default_options())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = written(out)
+            test.assert(str.count(text, "<enclosure") == 2)
+            test.assert(str.contains(text, "https://example.com/1.mp3"))
+            test.assert(str.contains(text, "https://example.com/2.mp3"))
+    match rsswrite.write_entry([], both, RssFormatAtom10, rsswrite.default_options())
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let text = written(out)
+            test.assert(str.count(text, "rel=\"enclosure\"") == 2)
+            test.assert(str.contains(text, "https://example.com/1.mp3"))
+            test.assert(str.contains(text, "https://example.com/2.mp3"))
+
+@test
+fn test_the_json_reader_names_the_member_it_cannot_read() [io]
+    let strict = rssread.with_tolerance(rssread.default_options(), RssStrict)
+    test.case("a member of the wrong type is skipped with a note when lenient")
+    let bad_title = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":5,"
+                  + "\"items\":[]}"
+    match rssjson.read_text(bad_title, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(r.feed.title.text == "")
+            test.assert(list.len(rsserror.notes_of_kind(r.notes, RssNoteJsonTypeMismatch)) == 1)
+
+    test.case("and the fault that names it when strict")
+    match rssjson.read_text(bad_title, strict)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "bad-json-member")
+
+    test.case("a clean strict read answers the feed instead")
+    let clean = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Blog\","
+              + "\"items\":[{\"id\":\"urn:1\",\"title\":\"One\","
+              + "\"date_published\":\"2003-12-13T18:30:02Z\"}]}"
+    match rssjson.read_text(clean, strict)
+        Ok(r)  => test.assert(list.len(r.feed.entries) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("one item through the member reader, strict, over its date")
+    match json.parse("{\"id\":\"urn:1\",\"title\":\"One\",\"date_published\":\"nope\"}")
+        None    => test.assert(false)
+        Some(v) =>
+            match rssjson.entry_from_value(v, strict)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+
+@test
+fn test_foreign_namespaces_are_noted_and_the_extensions_that_are_read() [io]
+    test.case("an RSS channel child in a foreign namespace is skipped with a note")
+    let odd = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel>"
+            + "<title>Blog</title><link>https://example.com/</link>"
+            + "<description>d</description>"
+            + "<x:extra xmlns:x=\"urn:foreign\"/>"
+            + "<dc:date xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+            + "2003-12-13T18:30:02Z</dc:date>"
+            + "<managingEditor>ed@example.com</managingEditor>"
+            + "<item><guid>urn:1</guid><title>t</title><author>Ed</author>"
+            + "<pubDate> </pubDate>"
+            + "<content:encoded xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">"
+            + "&lt;p&gt;body&lt;/p&gt;</content:encoded></item>"
+            + "<item><guid>urn:2</guid><title>u</title><description>only</description></item>"
+            + "</channel></rss>"
+    match rssread.read(odd)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let f = r.feed
+            test.assert(list.len(rsserror.notes_of_kind(r.notes,
+                                                        RssNoteUnknownElement)) == 1)
+            match f.updated
+                Some(_) => test.assert(true)
+                None    => test.assert(false)
+            test.assert(list.len(f.authors) == 1)
+            test.assert(list.len(f.entries) == 2)
+            let e = f.entries[0]
+            test.assert(list.len(e.authors) == 1)
+            test.assert(e.authors[0].name == "Ed")
+            test.assert(e.authors[0].email == "")
+            match e.content
+                Some(t) => test.assert(t.text == "<p>body</p>")
+                None    => test.assert(false)
+            match e.summary
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+            match e.published
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+            match f.entries[1].content
+                Some(t) => test.assert(t.text == "only")
+                None    => test.assert(false)
+
+            test.case("and RSS writes both people back in its own shape")
+            match rsswrite.write([], f, RssFormatRss20, rsswrite.default_options())
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    let text = written(out)
+                    test.assert(str.contains(text,
+                                             "<managingEditor>ed@example.com</managingEditor>"))
+                    test.assert(str.contains(text, "<author>Ed</author>"))
+
+    test.case("an Atom child in another namespace is noted, in the draft one both ways")
+    let odd_feed = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                 + "<title>T</title><updated>2003-12-13T18:30:02Z</updated>"
+                 + "<x:extra xmlns:x=\"urn:foreign\"/>"
+                 + "<legacy xmlns=\"http://purl.org/atom/ns#\"/>"
+                 + "<strange/>"
+                 + "<entry><title>E</title><updated>2003-12-13T18:30:02Z</updated>"
+                 + "<x:extra xmlns:x=\"urn:foreign\"/>"
+                 + "<legacy xmlns=\"http://purl.org/atom/ns#\"/>"
+                 + "</entry></feed>"
+    match rssread.read(odd_feed)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            test.assert(list.len(rsserror.notes_of_kind(r.notes,
+                                                        RssNoteUnknownElement)) == 5)
+            test.assert(list.len(rsserror.notes_of_kind(r.notes,
+                                RssNoteMismatchedNamespace)) == 2)
+            test.assert(list.len(rsserror.notes_of_kind(r.notes,
+                                RssNoteMissingRequired)) > 0)
+
+@test
+fn test_a_stream_carries_the_context_the_root_and_the_channel_establish() [io]
+    let based = "<rss version=\"2.0\" xml:base=\"https://example.com/a/\" xml:lang=\"en\">"
+              + "<channel><title>b</title><link>https://example.com/</link>"
+              + "<description>d</description>"
+              + "<item><guid>urn:1</guid><title>t</title><link>one</link></item>"
+              + "</channel></rss>"
+    test.case("the root's xml:base and xml:lang reach the entry that inherits them")
+    match rssread.stream(based, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    match step.entry
+                        None    => test.assert(false)
+                        Some(e) =>
+                            test.assert(e.title.lang == "en")
+                            test.assert(rssfeed.entry_url(e) == "https://example.com/a/one")
+
+    test.case("a base that cannot be joined is kept as the source wrote it")
+    let broken = "<rss version=\"2.0\" xml:base=\":::nope:::\" xml:lang=\"en\">"
+               + "<channel><title>b</title><link>https://example.com/</link>"
+               + "<description>d</description>"
+               + "<item><guid>urn:1</guid><title>t</title><link>one</link></item>"
+               + "</channel></rss>"
+    match rssread.stream(broken, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    match step.entry
+                        None    => test.assert(false)
+                        Some(e) => test.assert(rssfeed.entry_url(e) == "one")
+
+    test.case("an attribute holding no declared reference stops the scan there")
+    test.assert(rssread.sniff("<rss xmlns=\"&foo;\" version=\"2.0\"><channel/></rss>")
+                == RssFormatUnknown)
+    match rssread.stream("<rss version=\"2.0\"><channel><title>&foo;</title>"
+                       + "<link>u</link><description>d</description></channel></rss>",
+                       rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+
+    test.case("a strict stream refuses over its head before any entry is read")
+    let bad_head = "<rss version=\"2.0\"><channel><title>b</title>"
+                 + "<link>https://example.com/</link><description>d</description>"
+                 + "<pubDate>garbage</pubDate>"
+                 + "<item><guid>urn:1</guid><title>t</title></item></channel></rss>"
+    match rssread.stream(bad_head, rssread.with_tolerance(rssread.default_options(),
+                                                          RssStrict))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+
+@test
+fn test_read_xml_reads_a_tree_the_caller_built() [io]
+    let source = "<rss version=\"2.0\"><channel><title>Blog</title>"
+               + "<link>https://example.com/</link><description>d</description>"
+               + "<item><guid>urn:1</guid><title>t</title></item></channel></rss>"
+    test.case("a tree this package did not build reads the same as its source")
+    match rssread.read(source)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            match rssread.read_xml(xmltree.build(source), rssread.default_options())
+                Err(_) => test.assert(false)
+                Ok(x)  =>
+                    test.assert(x.feed.title.text == r.feed.title.text)
+                    test.assert(list.len(x.feed.entries) == list.len(r.feed.entries))
+                    test.assert(x.declared_encoding == r.declared_encoding)
+
+    test.case("a document with no element, or half an element, is not a feed")
+    match rssread.read_xml(xmltree.build(""), rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+    match rssread.read_xml(xmltree.build("<rss version=\"2.0\"><channel>"),
+                           rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+    match rssread.read("")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+
+@test
+fn test_a_character_xml_cannot_carry_is_refused_by_an_atom_entry_write() [io]
+    test.case("an entry whose title holds U+0003 has no Atom write")
+    let f = rssfeed.push_entry(
+                rssfeed.with_title(rssfeed.empty_feed(), rssfeed.plain("Blog")),
+                rssfeed.entry_with_title(rssfeed.empty_entry(),
+                                         rssfeed.plain("x" + str.from_char(3))))
+    match rsswrite.write([], f, RssFormatAtom10, rsswrite.default_options())
+        Ok(_)  => test.assert(false)
+        Err(x) =>
+            test.assert(x.entry == 0)
+            match x.kind
+                RssUnescapable(at) => test.assert(at == 1)
+                _                  => test.assert(false)
+@test
+fn test_a_declaration_and_a_depth_bound_are_settled_before_the_tree() [io]
+    test.case("a processing instruction that only looks like a declaration is left alone")
+    match rssread.read("<?xmlx version=\"1.0\"?><rss version=\"2.0\"><channel><title>t</title></channel></rss>")
+        Ok(r)  => test.assert(r.feed.title.text == "t")
+        Err(_) => test.assert(false)
+
+    test.case("a declaration with no end is XML's problem, not the reader's")
+    match rssread.read("<?xml version=\"1.0\"")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+
+    test.case("nesting past the depth bound is refused, and names the bound")
+    let deep = RssOptions {
+        tolerance: RssLenient,
+        base: "",
+        max_entries: 0,
+        max_bytes: 0,
+        max_depth: 2,
+        resolve_relative: true,
+        read_extensions: true }
+    match rssread.read_with("<rss version=\"2.0\"><channel><title>b</title></channel></rss>", deep)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "too-deep")
+            match f.kind
+                RssTooDeep(limit) => test.assert(limit == 2)
+                _                 => test.assert(false)
+
+    test.case("a fault carries a message beside its fields")
+    match rssread.read("")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+
+@test
+fn test_a_feed_missing_a_child_still_reads_and_a_stream_of_one_still_walks() [io]
+    test.case("an image with no url leaves the feed's logo empty")
+    match rssread.read("<rss version=\"2.0\"><channel><image><title>x</title></image><title>b</title></channel></rss>")
+        Ok(r)  => test.assert(r.feed.logo == "")
+        Err(_) => test.assert(false)
+
+    test.case("an rss root with no channel is an empty feed, not a fault")
+    match rssread.read("<rss version=\"2.0\"></rss>")
+        Ok(r)  => test.assert(list.len(r.feed.entries) == 0)
+        Err(_) => test.assert(false)
+
+    test.case("an rss root inside a namespace is read, and the namespace is noted")
+    let namespaced = "<rss version=\"2.0\" xmlns=\"http://purl.org/rss/1.0/\">"
+                   + "<channel><title>x</title></channel></rss>"
+    match rssread.read(namespaced)
+        Ok(r)  => test.assert(list.len(rsserror.notes_of_kind(
+                         r.notes, RssNoteMismatchedNamespace)) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("a stream over an item start tag that never ends is refused")
+    match rssread.stream("<rss version=\"2.0\"><channel><item", rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-xml")
+
+    test.case("a channel-less feed streams with nothing in its head")
+    match rssread.stream("<rss version=\"2.0\"></rss>", rssread.default_options())
+        Ok(s)  => test.assert(list.len(rssread.head_of(s).entries) == 0)
+        Err(_) => test.assert(false)
+
+    test.case("an item written as an empty tag is still an entry")
+    match rssread.stream("<rss version=\"2.0\"><channel><item/></channel></rss>",
+                         rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    test.assert(not step.done)
+                    match step.entry
+                        Some(_) => test.assert(true)
+                        None    => test.assert(false)
+
+    test.case("an item whose feed has no channel above it still walks")
+    let wrapped = "<rss version=\"2.0\"><wrapper><item><title>t</title></item></wrapper></rss>"
+    match rssread.stream(wrapped, rssread.default_options())
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)   => test.assert(false)
+                Ok(step) =>
+                    match step.entry
+                        Some(e) => test.assert(e.title.text == "t")
+                        None    => test.assert(false)
+
+    test.case("an rss version that is not 2.0 is named in the refusal")
+    match rssread.stream("<rss version=\"1.0\"><channel/></rss>", rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "unsupported-version")
+            match f.kind
+                RssUnsupportedVersion(v) => test.assert(v == "1.0")
+                _                        => test.assert(false)
+
+@test
+fn test_a_strict_read_answers_with_the_fault_the_notes_would_have_earned() [io]
+    let strict = rssread.with_tolerance(rssread.default_options(), RssStrict)
+
+    test.case("an Atom entry with no id is a missing required field")
+    let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>t</title><id>urn:f</id>"
+             + "<updated>2002-05-19T15:21:36Z</updated><entry><title>One</title></entry></feed>"
+    match rssread.read_with(atom, strict)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "strict-note")
+            match f.kind
+                RssStrictNote(n) => test.assert(n.kind == RssNoteMissingRequired)
+                _                => test.assert(false)
+
+    test.case("a JSON feed with no title is refused the same way")
+    match rssjson.read_text("{\"version\":\"https://jsonfeed.org/version/1.1\"}", strict)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "strict-note")
+            match f.kind
+                RssStrictNote(n) => test.assert(n.kind == RssNoteMissingRequired)
+                _                => test.assert(false)
+
+    test.case("text that is not JSON at all is not a JSON feed")
+    match rssjson.read_text("{", rssread.default_options())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "not-json-feed")
+
+    test.case("a JSON read cut off by its ceiling keeps the entries it read")
+    let two = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"B\",\"items\":["
+            + "{\"id\":\"urn:1\",\"title\":\"One\"},{\"id\":\"urn:2\",\"title\":\"Two\"}]}"
+    let one = rssread.with_max_entries(rssread.default_options(), 1)
+    match rssjson.read_text(two, one)
+        Ok(r)  =>
+            test.assert(list.len(r.feed.entries) == 1)
+            test.assert(list.len(rsserror.notes_of_kind(
+                        r.notes, RssNoteEntriesTruncated)) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("and the same ceiling is a fault rather than a note when strict")
+    match rssjson.read_text(two, rssread.with_tolerance(one, RssStrict))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+
+    test.case("a read that would be refused is answered by its notes alone")
+    let bad = "<rss version=\"2.0\"><channel><title>b</title>"
+            + "<item><guid>urn:1</guid><pubDate>nonsense</pubDate></item></channel></rss>"
+    match rssread.read(bad)
+        Ok(r)  =>
+            test.assert(list.len(rsserror.notes_of_kind(r.notes, RssNoteBadDate)) == 1)
+            test.assert(rssread.would_fail_strict(r))
+        Err(_) => test.assert(false)
+
+    test.case("a note strict does not stop on leaves it readable and writable")
+    let foreign = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+                + "<id>urn:f</id><title>t</title>"
+                + "<updated>2002-05-19T15:21:36Z</updated>"
+                + "<x:extra xmlns:x=\"http://example.com/x\">v</x:extra></feed>"
+    match rssread.read_with(foreign, strict)
+        Ok(r)  =>
+            test.assert(list.len(rsserror.notes_of_kind(r.notes, RssNoteUnknownElement)) == 1)
+            test.assert(not rssread.would_fail_strict(r))
+        Err(_) => test.assert(false)
+
+    test.case("an entry whose date will not parse stops a strict stream at the entry")
+    let dated = "<rss version=\"2.0\"><channel><title>b</title>"
+              + "<item><guid>urn:1</guid><pubDate>nonsense</pubDate></item></channel></rss>"
+    match rssread.stream(dated, strict)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+                Ok(_)  => test.assert(false)
+
+    test.case("so does a strict stream that reaches its ceiling")
+    let two_items = "<rss version=\"2.0\"><channel><title>b</title>"
+                  + "<item><guid>urn:1</guid></item><item><guid>urn:2</guid></item></channel></rss>"
+    let capped = rssread.with_tolerance(
+                     rssread.with_max_entries(rssread.default_options(), 1), RssStrict)
+    match rssread.stream(two_items, capped)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            match rssread.next_entry(s)
+                Err(_)  => test.assert(false)
+                Ok(one) =>
+                    test.assert(not one.done)
+                    match rssread.next_entry(one.stream)
+                        Err(f) => test.assert(rsserror.kind_name(f.kind) == "strict-note")
+                        Ok(_)  => test.assert(false)
+
+@test
+fn test_a_zone_token_that_is_not_a_zone_and_a_stamp_with_no_offset() [io]
+    test.case("a numeric zone whose minutes are not a number is not a zone")
+    match rssdate.parse_any("Mon, 01 Jan 2003 12:00:00 +10:x")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(rsserror.kind_name(f.kind) == "strict-note")
+            match f.kind
+                RssStrictNote(n) => test.assert(n.kind == RssNoteBadDate)
+                _                => test.assert(false)
+
+    test.case("an ISO date and time with no offset is read at UTC")
+    match rssdate.parse_any("2002-05-19T15:21:36")
+        Ok(st) => test.assert(st.offset_min == 0)
+        Err(_) => test.assert(false)

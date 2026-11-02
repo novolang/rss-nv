@@ -1,7 +1,5 @@
 // rssfeed.nv — one feed value, whatever the format on the wire was.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE POINT OF THE PACKAGE IS THIS FILE.  RSS 2.0, Atom 1.0 and JSON
 // Feed 1.1 describe the same thing three times with three vocabularies,
 // and a program that reads feeds does not want to know which one it
@@ -36,7 +34,59 @@
 // length zero.  Only a scalar that a format genuinely marks as present
 // or missing is an `?`.
 
+use std.list
 use civil
+
+// The instant a stamp names, in seconds from the epoch: the reading and
+// the offset brought back together.  Two stamps are ordered by this and
+// not by their readings, which is what puts a `12:00+01:00` before the
+// `12:00Z` that is the same moment.
+fn instant_of(st: RssStamp) -> Int
+    civil.epoch_day(st.at.date) * 86400 - st.offset_min * 60
+        + st.at.time.hour * 3600 + st.at.time.minute * 60 + st.at.time.second
+
+// An Atom link with no `rel` attribute is an alternate link rather than
+// an untyped one (RFC 4287 § 4.2.7.2), so an empty rel is filled in
+// where the link is built and never has to be asked about again.
+fn rel_filled(rel: Str) -> Str
+    if rel == ""
+        return "alternate"
+    rel
+
+// True when `a` belongs before `b` on a timeline: `a` is dated and `b`
+// is not, or both are dated and `a` is the later instant.  Two undated
+// entries are never ordered against each other, which is what keeps
+// them in the order they arrived.
+fn beats(a: RssEntry, b: RssEntry) -> Bool
+    let x = entry_when(a)
+    let y = entry_when(b)
+    match x
+        Some(sa) =>
+            match y
+                Some(sb) => compare_stamps(sa, sb) > 0
+                None     => true
+        None     => false
+
+// True when the candidate `s` is later than the running best `newest`
+// carries; an unset best loses to whatever it is offered.
+fn later_than(best: ?RssStamp, s: RssStamp) -> Bool
+    match best
+        Some(b) => compare_stamps(s, b) > 0
+        None    => true
+
+// `sorted` with `e` placed at the first position it beats, so entries
+// that share a stamp keep the order they arrived in.  The position is
+// found by walking rather than by handing the sort to `list.sort_by`,
+// whose order for equal keys is not specified.
+fn insert_sorted(sorted: [RssEntry], e: RssEntry) -> [RssEntry]
+    var at = 0
+    for s in sorted
+        if beats(e, s)
+            break
+        at = at + 1
+    let head = list.concat(list.slice(sorted, 0, at), [e])
+    let whole = list.concat(head, list.slice(sorted, at, list.len(sorted)))
+    whole
 
 // How to read the characters in an `RssText`.
 //
@@ -303,7 +353,25 @@ pub enum RssFormat
 //     println("[${rssfeed.empty_feed().title.text}]")
 // ```
 pub fn empty_feed() -> RssFeed []
-    todo("rss-nv.rssfeed.empty_feed")
+    RssFeed {
+        id: "",
+        title: plain(""),
+        subtitle: None,
+        links: [],
+        authors: [],
+        contributors: [],
+        categories: [],
+        updated: None,
+        published: None,
+        generator: "",
+        icon: "",
+        logo: "",
+        rights: None,
+        language: "",
+        ttl_minutes: 0,
+        next_url: "",
+        expired: false,
+        entries: [] }
 
 // An entry with nothing in it.
 //
@@ -314,7 +382,26 @@ pub fn empty_feed() -> RssFeed []
 //     println("[${rssfeed.empty_entry().id}]")
 // ```
 pub fn empty_entry() -> RssEntry []
-    todo("rss-nv.rssfeed.empty_entry")
+    RssEntry {
+        id: "",
+        id_is_permalink: false,
+        title: plain(""),
+        links: [],
+        summary: None,
+        content: None,
+        authors: [],
+        contributors: [],
+        categories: [],
+        published: None,
+        updated: None,
+        enclosures: [],
+        rights: None,
+        source_id: "",
+        url: "",
+        external_url: "",
+        image: "",
+        banner_image: "",
+        lang: "" }
 
 // Characters, to be shown as they are.
 //
@@ -325,7 +412,7 @@ pub fn empty_entry() -> RssEntry []
 //     println(rssfeed.plain("hello").text)
 // ```
 pub fn plain(s: Str) -> RssText []
-    todo("rss-nv.rssfeed.plain")
+    RssText { text: s, kind: RssTextPlain, base: "", lang: "" }
 
 // A fragment of HTML.
 //
@@ -336,7 +423,7 @@ pub fn plain(s: Str) -> RssText []
 //     println(rssfeed.html("<p>hi</p>").text)
 // ```
 pub fn html(s: Str) -> RssText []
-    todo("rss-nv.rssfeed.html")
+    RssText { text: s, kind: RssTextHtml, base: "", lang: "" }
 
 // A fragment of XHTML, already serialised out of its wrapper `<div>`.
 //
@@ -347,7 +434,7 @@ pub fn html(s: Str) -> RssText []
 //     println(rssfeed.xhtml("<p>hi</p>").text)
 // ```
 pub fn xhtml(s: Str) -> RssText []
-    todo("rss-nv.rssfeed.xhtml")
+    RssText { text: s, kind: RssTextXhtml, base: "", lang: "" }
 
 // A text with a base URI and a language attached.
 //
@@ -359,7 +446,7 @@ pub fn xhtml(s: Str) -> RssText []
 //     println(t.base)
 // ```
 pub fn text_in(s: Str, kind: RssTextType, base: Str, lang: Str) -> RssText []
-    todo("rss-nv.rssfeed.text_in")
+    RssText { text: s, kind: kind, base: base, lang: lang }
 
 // A link.  `rel` empty means `alternate`, which is what RFC 4287
 // § 4.2.7.2 says an Atom link with no `rel` attribute is.
@@ -371,7 +458,7 @@ pub fn text_in(s: Str, kind: RssTextType, base: Str, lang: Str) -> RssText []
 //     println(rssfeed.link("https://example.com/", "alternate", "text/html").href)
 // ```
 pub fn link(href: Str, rel: Str, mime: Str) -> RssLink []
-    todo("rss-nv.rssfeed.link")
+    link_full(href, rel, mime, "", "", 0)
 
 // A link with every attribute the formats carry.
 //
@@ -385,7 +472,8 @@ pub fn link(href: Str, rel: Str, mime: Str) -> RssLink []
 // ```
 pub fn link_full(href: Str, rel: Str, mime: Str, title: Str, hreflang: Str,
                  length: Int) -> RssLink []
-    todo("rss-nv.rssfeed.link_full")
+    RssLink { href: href, rel: rel_filled(rel), mime: mime, title: title,
+              hreflang: hreflang, length: length }
 
 // A person.
 //
@@ -396,7 +484,7 @@ pub fn link_full(href: Str, rel: Str, mime: Str, title: Str, hreflang: Str,
 //     println(rssfeed.person("Ada", "ada@example.com", "").name)
 // ```
 pub fn person(name: Str, email: Str, uri: Str) -> RssPerson []
-    todo("rss-nv.rssfeed.person")
+    RssPerson { name: name, email: email, uri: uri }
 
 // A category.
 //
@@ -407,7 +495,7 @@ pub fn person(name: Str, email: Str, uri: Str) -> RssPerson []
 //     println(rssfeed.category("novo-lang", "", "").term)
 // ```
 pub fn category(term: Str, scheme: Str, label: Str) -> RssCategory []
-    todo("rss-nv.rssfeed.category")
+    RssCategory { term: term, scheme: scheme, label: label }
 
 // An enclosure.
 //
@@ -418,7 +506,8 @@ pub fn category(term: Str, scheme: Str, label: Str) -> RssCategory []
 //     println(rssfeed.enclosure("https://example.com/a.mp3", "audio/mpeg", 1024).mime)
 // ```
 pub fn enclosure(url: Str, mime: Str, length: Int) -> RssEnclosure []
-    todo("rss-nv.rssfeed.enclosure")
+    RssEnclosure { url: url, mime: mime, length: length, duration_s: 0,
+                  title: "" }
 
 // A stamp: a civil date-time and how far east of UTC the feed wrote it.
 //
@@ -432,7 +521,7 @@ pub fn enclosure(url: Str, mime: Str, length: Int) -> RssEnclosure []
 //         Err(_) => println("no")
 // ```
 pub fn stamp(at: CivilDateTime, offset_min: Int) -> RssStamp []
-    todo("rss-nv.rssfeed.stamp")
+    RssStamp { at: at, offset_min: offset_min }
 
 // `f` with its identity set.
 //
@@ -443,7 +532,25 @@ pub fn stamp(at: CivilDateTime, offset_min: Int) -> RssStamp []
 //     println(rssfeed.with_id(rssfeed.empty_feed(), "urn:example:feed").id)
 // ```
 pub fn with_id(f: RssFeed, id: Str) -> RssFeed []
-    todo("rss-nv.rssfeed.with_id")
+    RssFeed {
+        id: id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with its title set.
 //
@@ -454,7 +561,25 @@ pub fn with_id(f: RssFeed, id: Str) -> RssFeed []
 //     println(rssfeed.with_title(rssfeed.empty_feed(), rssfeed.plain("Blog")).title.text)
 // ```
 pub fn with_title(f: RssFeed, title: RssText) -> RssFeed []
-    todo("rss-nv.rssfeed.with_title")
+    RssFeed {
+        id: f.id,
+        title: title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with its subtitle set.
 //
@@ -468,7 +593,25 @@ pub fn with_title(f: RssFeed, title: RssText) -> RssFeed []
 //         None    => println("none")
 // ```
 pub fn with_subtitle(f: RssFeed, subtitle: RssText) -> RssFeed []
-    todo("rss-nv.rssfeed.with_subtitle")
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: Some(subtitle),
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with its last-changed stamp set.
 //
@@ -486,7 +629,25 @@ pub fn with_subtitle(f: RssFeed, subtitle: RssText) -> RssFeed []
 //         Err(_) => println("no")
 // ```
 pub fn with_updated(f: RssFeed, updated: RssStamp) -> RssFeed []
-    todo("rss-nv.rssfeed.with_updated")
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: Some(updated),
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with its language set.
 //
@@ -497,7 +658,25 @@ pub fn with_updated(f: RssFeed, updated: RssStamp) -> RssFeed []
 //     println(rssfeed.with_language(rssfeed.empty_feed(), "en-GB").language)
 // ```
 pub fn with_language(f: RssFeed, lang: Str) -> RssFeed []
-    todo("rss-nv.rssfeed.with_language")
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: lang,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with what produced it named.
 //
@@ -508,7 +687,25 @@ pub fn with_language(f: RssFeed, lang: Str) -> RssFeed []
 //     println(rssfeed.with_generator(rssfeed.empty_feed(), "novo-lang").generator)
 // ```
 pub fn with_generator(f: RssFeed, generator: Str) -> RssFeed []
-    todo("rss-nv.rssfeed.with_generator")
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with one more link.
 //
@@ -521,7 +718,26 @@ pub fn with_generator(f: RssFeed, generator: Str) -> RssFeed []
 //     println("${list.len(rssfeed.push_link(rssfeed.empty_feed(), l).links)}")
 // ```
 pub fn push_link(f: RssFeed, l: RssLink) -> RssFeed []
-    todo("rss-nv.rssfeed.push_link")
+    let links = list.concat(f.links, [l])
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with one more author.
 //
@@ -534,7 +750,26 @@ pub fn push_link(f: RssFeed, l: RssLink) -> RssFeed []
 //     println("${list.len(rssfeed.push_author(rssfeed.empty_feed(), p).authors)}")
 // ```
 pub fn push_author(f: RssFeed, p: RssPerson) -> RssFeed []
-    todo("rss-nv.rssfeed.push_author")
+    let authors = list.concat(f.authors, [p])
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with one more category.
 //
@@ -547,7 +782,26 @@ pub fn push_author(f: RssFeed, p: RssPerson) -> RssFeed []
 //     println("${list.len(rssfeed.push_category(rssfeed.empty_feed(), c).categories)}")
 // ```
 pub fn push_category(f: RssFeed, c: RssCategory) -> RssFeed []
-    todo("rss-nv.rssfeed.push_category")
+    let categories = list.concat(f.categories, [c])
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
 
 // `f` with one more entry, appended after the ones already there.
 //
@@ -560,7 +814,26 @@ pub fn push_category(f: RssFeed, c: RssCategory) -> RssFeed []
 //     println("${list.len(rssfeed.push_entry(rssfeed.empty_feed(), e).entries)}")
 // ```
 pub fn push_entry(f: RssFeed, e: RssEntry) -> RssFeed []
-    todo("rss-nv.rssfeed.push_entry")
+    let entries = list.concat(f.entries, [e])
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: entries }
 
 // `e` with its identity set, and whether that identity is also a URL.
 //
@@ -571,7 +844,26 @@ pub fn push_entry(f: RssFeed, e: RssEntry) -> RssFeed []
 //     println(rssfeed.entry_with_id(rssfeed.empty_entry(), "urn:x:1", false).id)
 // ```
 pub fn entry_with_id(e: RssEntry, id: Str, is_permalink: Bool) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_id")
+    RssEntry {
+        id: id,
+        id_is_permalink: is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with its title set.
 //
@@ -583,7 +875,26 @@ pub fn entry_with_id(e: RssEntry, id: Str, is_permalink: Bool) -> RssEntry []
 //     println(e.title.text)
 // ```
 pub fn entry_with_title(e: RssEntry, title: RssText) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_title")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with its full text set.
 //
@@ -597,7 +908,26 @@ pub fn entry_with_title(e: RssEntry, title: RssText) -> RssEntry []
 //         None    => println("none")
 // ```
 pub fn entry_with_content(e: RssEntry, content: RssText) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_content")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: Some(content),
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with its short form set.
 //
@@ -611,7 +941,26 @@ pub fn entry_with_content(e: RssEntry, content: RssText) -> RssEntry []
 //         None    => println("none")
 // ```
 pub fn entry_with_summary(e: RssEntry, summary: RssText) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_summary")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: Some(summary),
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with the address a click should open.
 //
@@ -622,7 +971,26 @@ pub fn entry_with_summary(e: RssEntry, summary: RssText) -> RssEntry []
 //     println(rssfeed.entry_with_url(rssfeed.empty_entry(), "https://example.com/1").url)
 // ```
 pub fn entry_with_url(e: RssEntry, url: Str) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_url")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with its first-published stamp set.
 //
@@ -640,7 +1008,26 @@ pub fn entry_with_url(e: RssEntry, url: Str) -> RssEntry []
 //         Err(_) => println("no")
 // ```
 pub fn entry_with_published(e: RssEntry, at: RssStamp) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_published")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: Some(at),
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with its last-changed stamp set.
 //
@@ -658,7 +1045,26 @@ pub fn entry_with_published(e: RssEntry, at: RssStamp) -> RssEntry []
 //         Err(_) => println("no")
 // ```
 pub fn entry_with_updated(e: RssEntry, at: RssStamp) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_with_updated")
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: Some(at),
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with one more link.
 //
@@ -671,7 +1077,27 @@ pub fn entry_with_updated(e: RssEntry, at: RssStamp) -> RssEntry []
 //     println("${list.len(rssfeed.entry_push_link(rssfeed.empty_entry(), l).links)}")
 // ```
 pub fn entry_push_link(e: RssEntry, l: RssLink) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_push_link")
+    let links = list.concat(e.links, [l])
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with one more author.
 //
@@ -684,7 +1110,27 @@ pub fn entry_push_link(e: RssEntry, l: RssLink) -> RssEntry []
 //     println("${list.len(rssfeed.entry_push_author(rssfeed.empty_entry(), p).authors)}")
 // ```
 pub fn entry_push_author(e: RssEntry, p: RssPerson) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_push_author")
+    let authors = list.concat(e.authors, [p])
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with one more category.
 //
@@ -697,7 +1143,27 @@ pub fn entry_push_author(e: RssEntry, p: RssPerson) -> RssEntry []
 //     println("${list.len(rssfeed.entry_push_category(rssfeed.empty_entry(), c).categories)}")
 // ```
 pub fn entry_push_category(e: RssEntry, c: RssCategory) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_push_category")
+    let categories = list.concat(e.categories, [c])
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // `e` with one more enclosure.
 //
@@ -710,7 +1176,27 @@ pub fn entry_push_category(e: RssEntry, c: RssCategory) -> RssEntry []
 //     println("${list.len(rssfeed.entry_push_enclosure(rssfeed.empty_entry(), a).enclosures)}")
 // ```
 pub fn entry_push_enclosure(e: RssEntry, a: RssEnclosure) -> RssEntry []
-    todo("rss-nv.rssfeed.entry_push_enclosure")
+    let enclosures = list.concat(e.enclosures, [a])
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: e.external_url,
+        image: e.image,
+        banner_image: e.banner_image,
+        lang: e.lang }
 
 // ── asking a feed a question ─────────────────────────────────────────
 
@@ -724,7 +1210,10 @@ pub fn entry_push_enclosure(e: RssEntry, a: RssEnclosure) -> RssEntry []
 //     println("${rssfeed.text_is_markup(rssfeed.html("<p>hi</p>"))}")
 // ```
 pub fn text_is_markup(t: RssText) -> Bool []
-    todo("rss-nv.rssfeed.text_is_markup")
+    match t.kind
+        RssTextPlain => false
+        RssTextHtml  => true
+        RssTextXhtml => true
 
 // The first link whose `rel` is `rel`, or `None`.
 //
@@ -737,7 +1226,7 @@ pub fn text_is_markup(t: RssText) -> Bool []
 //         None    => println("none")
 // ```
 pub fn link_with_rel(links: [RssLink], rel: Str) -> ?RssLink []
-    todo("rss-nv.rssfeed.link_with_rel")
+    list.find(links, l => l.rel == rel)
 
 // Every link whose `rel` is `rel`.
 //
@@ -749,7 +1238,7 @@ pub fn link_with_rel(links: [RssLink], rel: Str) -> ?RssLink []
 //     println("${list.len(rssfeed.links_with_rel(rssfeed.empty_feed().links, "alternate"))}")
 // ```
 pub fn links_with_rel(links: [RssLink], rel: Str) -> [RssLink] []
-    todo("rss-nv.rssfeed.links_with_rel")
+    list.filter(links, l => l.rel == rel)
 
 // The feed's own address: the `rel="self"` link, or the empty string.
 //
@@ -764,7 +1253,9 @@ pub fn links_with_rel(links: [RssLink], rel: Str) -> [RssLink] []
 //     println("[${rssfeed.self_url(rssfeed.empty_feed())}]")
 // ```
 pub fn self_url(f: RssFeed) -> Str []
-    todo("rss-nv.rssfeed.self_url")
+    if let Some(l) = link_with_rel(f.links, "self")
+        return l.href
+    ""
 
 // The site the feed belongs to: the `rel="alternate"` link, or the
 // empty string.
@@ -776,7 +1267,9 @@ pub fn self_url(f: RssFeed) -> Str []
 //     println("[${rssfeed.site_url(rssfeed.empty_feed())}]")
 // ```
 pub fn site_url(f: RssFeed) -> Str []
-    todo("rss-nv.rssfeed.site_url")
+    if let Some(l) = link_with_rel(f.links, "alternate")
+        return l.href
+    ""
 
 // The address a click on `e` should open: `e.url` when the entry named
 // one, otherwise its `rel="alternate"` link, otherwise its `id` when
@@ -792,7 +1285,13 @@ pub fn site_url(f: RssFeed) -> Str []
 //     println("[${rssfeed.entry_url(rssfeed.empty_entry())}]")
 // ```
 pub fn entry_url(e: RssEntry) -> Str []
-    todo("rss-nv.rssfeed.entry_url")
+    if e.url != ""
+        return e.url
+    if let Some(l) = link_with_rel(e.links, "alternate")
+        return l.href
+    if e.id_is_permalink
+        return e.id
+    ""
 
 // The best full text for `e`: its `content` when it has one, otherwise
 // its `summary`, otherwise an empty plain text.
@@ -804,7 +1303,11 @@ pub fn entry_url(e: RssEntry) -> Str []
 //     println("[${rssfeed.entry_body(rssfeed.empty_entry()).text}]")
 // ```
 pub fn entry_body(e: RssEntry) -> RssText []
-    todo("rss-nv.rssfeed.entry_body")
+    if let Some(t) = e.content
+        return t
+    if let Some(t) = e.summary
+        return t
+    plain("")
 
 // When `e` happened: its `published` when it has one, otherwise its
 // `updated`, otherwise `None`.
@@ -818,7 +1321,9 @@ pub fn entry_body(e: RssEntry) -> RssText []
 //         None    => println("undated")
 // ```
 pub fn entry_when(e: RssEntry) -> ?RssStamp []
-    todo("rss-nv.rssfeed.entry_when")
+    if let Some(s) = e.published
+        return Some(s)
+    e.updated
 
 // The latest `entry_when` over `f.entries`, or `f.updated`, or `None`.
 //
@@ -833,7 +1338,12 @@ pub fn entry_when(e: RssEntry) -> ?RssStamp []
 //         None    => println("undated")
 // ```
 pub fn newest(f: RssFeed) -> ?RssStamp []
-    todo("rss-nv.rssfeed.newest")
+    var best = f.updated
+    for e in f.entries
+        if let Some(s) = entry_when(e)
+            if later_than(best, s)
+                best = Some(s)
+    best
 
 // `a` before, equal to or after `b` as `-1`, `0`, `1`, comparing the
 // two instants rather than the two wall clocks — so a stamp written
@@ -851,7 +1361,19 @@ pub fn newest(f: RssFeed) -> ?RssStamp []
 //         Err(_) => println("no")
 // ```
 pub fn compare_stamps(a: RssStamp, b: RssStamp) -> Int []
-    todo("rss-nv.rssfeed.compare_stamps")
+    let x = instant_of(a)
+    let y = instant_of(b)
+    if x != y
+        if x < y
+            return -1
+        return 1
+    let na = a.at.time.nano
+    let nb = b.at.time.nano
+    if na < nb
+        return -1
+    if na > nb
+        return 1
+    0
 
 // `f.entries` newest first by `entry_when`, undated entries last in
 // the order they arrived.
@@ -867,7 +1389,10 @@ pub fn compare_stamps(a: RssStamp, b: RssStamp) -> Int []
 //     println("${list.len(rssfeed.sorted_entries(rssfeed.empty_feed()))}")
 // ```
 pub fn sorted_entries(f: RssFeed) -> [RssEntry] []
-    todo("rss-nv.rssfeed.sorted_entries")
+    var out: [RssEntry] = []
+    for e in f.entries
+        out = insert_sorted(out, e)
+    out
 
 // The entry whose `id` is `id`, or `None`.
 //
@@ -880,7 +1405,7 @@ pub fn sorted_entries(f: RssFeed) -> [RssEntry] []
 //         None    => println("none")
 // ```
 pub fn entry_by_id(f: RssFeed, id: Str) -> ?RssEntry []
-    todo("rss-nv.rssfeed.entry_by_id")
+    list.find(f.entries, e => e.id == id)
 
 // The name of a format, as it appears in a fault message and in
 // `rssread.RssRead.format`: `rss20`, `atom10`, `json11`, `unknown`.
@@ -892,7 +1417,11 @@ pub fn entry_by_id(f: RssFeed, id: Str) -> ?RssEntry []
 //     println(rssfeed.format_name(RssFormatAtom10))
 // ```
 pub fn format_name(f: RssFormat) -> Str []
-    todo("rss-nv.rssfeed.format_name")
+    match f
+        RssFormatRss20   => "rss20"
+        RssFormatAtom10  => "atom10"
+        RssFormatJson11  => "json11"
+        RssFormatUnknown => "unknown"
 
 // The media type a server should send a feed of this format as:
 // `application/rss+xml`, `application/atom+xml`,
@@ -905,4 +1434,8 @@ pub fn format_name(f: RssFormat) -> Str []
 //     println(rssfeed.format_mime(RssFormatAtom10))
 // ```
 pub fn format_mime(f: RssFormat) -> Str []
-    todo("rss-nv.rssfeed.format_mime")
+    match f
+        RssFormatRss20   => "application/rss+xml"
+        RssFormatAtom10  => "application/atom+xml"
+        RssFormatJson11  => "application/feed+json"
+        RssFormatUnknown => ""

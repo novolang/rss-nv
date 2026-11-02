@@ -1,7 +1,7 @@
 // rsserror.nv — one vocabulary for everything that can be wrong with a
 // feed, split by whether it stopped the read.
 //
-// Every body here is a `todo()`; the signatures are the design.
+//
 //
 // A NOTE AND A FAULT ARE ONE VOCABULARY, AND THE SPLIT IS THE POLICY.
 // feedparser has a single `bozo` flag and a single `bozo_exception`,
@@ -24,8 +24,43 @@
 // byte 91 200" is. `entry` is `-1` for something wrong with the feed
 // itself rather than with one of its items.
 
+use std.list
 use rssfeed
 use xmlerror
+
+// What the reader did about a note, in the few words a line has room
+// for.  A note is a report rather than a failure, so the sentence ends
+// with the repair rather than with the deviation.
+//
+// Only `note_text` asks, and every kind is named so the next kind can
+// be added without a caller changing.
+fn note_action(kind: RssNoteKind) -> Str
+    match kind
+        RssNoteUnknownElement      => "the element was skipped"
+        RssNoteBadDate             => "the stamp is empty"
+        RssNoteDateWrongFormat     => "it was read anyway"
+        RssNoteTwoDigitYear        => "the year was widened"
+        RssNoteUnknownTimezone     => "the zone was read as +0000"
+        RssNoteRelativeUrl         => "it was resolved against the base"
+        RssNoteUnresolvedUrl       => "it was kept as written"
+        RssNoteSyntheticId         => "the id was taken from what the item had"
+        RssNoteDuplicateId         => "both entries are kept"
+        RssNoteUndeclaredEntity    => "the reference was left as written"
+        RssNoteContentTypeGuessed  => "the text was taken as HTML"
+        RssNoteMismatchedNamespace => "it was read anyway"
+        RssNoteAuthorSplit         => "the address and the name were split"
+        RssNoteEntriesTruncated    => "the rest were dropped"
+        RssNoteMissingRequired     => "an empty value stands in"
+        RssNoteJsonTypeMismatch    => "the member was skipped"
+        RssNoteEncodingIgnored     => "the bytes were read as UTF-8"
+
+// The text the note is about, as a trailing clause, or the empty
+// string when it carries none.  A bad date that does not quote the
+// date it could not read is a note a publisher cannot act on.
+fn detail_clause(n: RssNote) -> Str
+    if n.detail == ""
+        return ""
+    " [${n.detail}]"
 
 // What a reader repaired, guessed at or ignored.
 //
@@ -168,10 +203,8 @@ impl Error for RssFault
     // The one-line message: `rsserror.message`'s sentence, the kind's
     // short name with the byte offset and the entry index it happened
     // at.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("rss-nv.RssFault.message")
+        message(self)
 
 // A fault, built.
 //
@@ -182,7 +215,7 @@ impl Error for RssFault
 //     println("${rsserror.fault(RssRdfRefused, 0, 0 - 1).at}")
 // ```
 pub fn fault(kind: RssFaultKind, at: Int, entry: Int) -> RssFault []
-    todo("rss-nv.rsserror.fault")
+    RssFault { kind: kind, at: at, entry: entry }
 
 // A note, built.
 //
@@ -193,7 +226,7 @@ pub fn fault(kind: RssFaultKind, at: Int, entry: Int) -> RssFault []
 //     println(rsserror.note(RssNoteBadDate, 12, 0, "yesterday").detail)
 // ```
 pub fn note(kind: RssNoteKind, at: Int, entry: Int, detail: Str) -> RssNote []
-    todo("rss-nv.rsserror.note")
+    RssNote { kind: kind, at: at, entry: entry, detail: detail }
 
 // Whether `RssStrict` turns a note of this kind into a fault.
 //
@@ -210,7 +243,24 @@ pub fn note(kind: RssNoteKind, at: Int, entry: Int, detail: Str) -> RssNote []
 //     println("${rsserror.stops_strict(RssNoteUnknownElement)}")
 // ```
 pub fn stops_strict(kind: RssNoteKind) -> Bool []
-    todo("rss-nv.rsserror.stops_strict")
+    match kind
+        RssNoteBadDate             => true
+        RssNoteEntriesTruncated    => true
+        RssNoteMissingRequired     => true
+        RssNoteJsonTypeMismatch    => true
+        RssNoteUnknownElement      => false
+        RssNoteDateWrongFormat     => false
+        RssNoteTwoDigitYear        => false
+        RssNoteUnknownTimezone     => false
+        RssNoteRelativeUrl         => false
+        RssNoteUnresolvedUrl       => false
+        RssNoteSyntheticId         => false
+        RssNoteDuplicateId         => false
+        RssNoteUndeclaredEntity    => false
+        RssNoteContentTypeGuessed  => false
+        RssNoteMismatchedNamespace => false
+        RssNoteAuthorSplit         => false
+        RssNoteEncodingIgnored     => false
 
 // The note kinds `stops_strict` answers true for, as a list — what a
 // README, a `--help` or a linting tool prints so a publisher knows in
@@ -224,7 +274,8 @@ pub fn stops_strict(kind: RssNoteKind) -> Bool []
 //     println("${list.len(rsserror.strict_kinds())}")
 // ```
 pub fn strict_kinds() -> [RssNoteKind] []
-    todo("rss-nv.rsserror.strict_kinds")
+    [RssNoteBadDate, RssNoteEntriesTruncated, RssNoteMissingRequired,
+     RssNoteJsonTypeMismatch]
 
 // The short name of a note kind, for a log line: `bad-date`,
 // `relative-url`, `synthetic-id`.
@@ -236,7 +287,24 @@ pub fn strict_kinds() -> [RssNoteKind] []
 //     println(rsserror.note_name(RssNoteBadDate))
 // ```
 pub fn note_name(kind: RssNoteKind) -> Str []
-    todo("rss-nv.rsserror.note_name")
+    match kind
+        RssNoteUnknownElement      => "unknown-element"
+        RssNoteBadDate             => "bad-date"
+        RssNoteDateWrongFormat     => "date-wrong-format"
+        RssNoteTwoDigitYear        => "two-digit-year"
+        RssNoteUnknownTimezone     => "unknown-timezone"
+        RssNoteRelativeUrl         => "relative-url"
+        RssNoteUnresolvedUrl       => "unresolved-url"
+        RssNoteSyntheticId         => "synthetic-id"
+        RssNoteDuplicateId         => "duplicate-id"
+        RssNoteUndeclaredEntity    => "undeclared-entity"
+        RssNoteContentTypeGuessed  => "content-type-guessed"
+        RssNoteMismatchedNamespace => "mismatched-namespace"
+        RssNoteAuthorSplit         => "author-split"
+        RssNoteEntriesTruncated    => "entries-truncated"
+        RssNoteMissingRequired     => "missing-required"
+        RssNoteJsonTypeMismatch    => "json-type-mismatch"
+        RssNoteEncodingIgnored     => "encoding-ignored"
 
 // One line a person can act on: what was odd, where, and what the
 // reader did about it.
@@ -248,7 +316,7 @@ pub fn note_name(kind: RssNoteKind) -> Str []
 //     println(rsserror.note_text(rsserror.note(RssNoteBadDate, 12, 3, "yesterday")))
 // ```
 pub fn note_text(n: RssNote) -> Str []
-    todo("rss-nv.rsserror.note_text")
+    "${note_name(n.kind)} at byte ${n.at}, entry ${n.entry}: ${note_action(n.kind)}${detail_clause(n)}"
 
 // The short name of a fault kind: `not-xml`, `rdf-refused`,
 // `not-writable`.
@@ -260,7 +328,19 @@ pub fn note_text(n: RssNote) -> Str []
 //     println(rsserror.kind_name(RssRdfRefused))
 // ```
 pub fn kind_name(kind: RssFaultKind) -> Str []
-    todo("rss-nv.rsserror.kind_name")
+    match kind
+        RssNotXml(_)             => "not-xml"
+        RssNoFeedElement(_)      => "no-feed-element"
+        RssRdfRefused            => "rdf-refused"
+        RssAtomDraftRefused      => "atom-draft-refused"
+        RssUnsupportedVersion(_) => "unsupported-version"
+        RssNotJsonFeed(_)        => "not-json-feed"
+        RssBadJsonMember(_, _)   => "bad-json-member"
+        RssStrictNote(_)         => "strict-note"
+        RssTooLarge(_)           => "too-large"
+        RssTooDeep(_)            => "too-deep"
+        RssNotWritable(_, _)     => "not-writable"
+        RssUnescapable(_)        => "unescapable"
 
 // One line a person can act on, naming the byte offset and the entry.
 //
@@ -271,7 +351,7 @@ pub fn kind_name(kind: RssFaultKind) -> Str []
 //     println(rsserror.message(rsserror.fault(RssRdfRefused, 0, 0 - 1)))
 // ```
 pub fn message(f: RssFault) -> Str []
-    todo("rss-nv.rsserror.message")
+    "${kind_name(f.kind)} at byte ${f.at}, entry ${f.entry}"
 
 // Whether a lenient read could have continued past a fault of this
 // kind. False for `RssNotXml`, `RssRdfRefused`, `RssAtomDraftRefused`
@@ -285,7 +365,19 @@ pub fn message(f: RssFault) -> Str []
 //     println("${rsserror.is_recoverable(RssRdfRefused)}")
 // ```
 pub fn is_recoverable(kind: RssFaultKind) -> Bool []
-    todo("rss-nv.rsserror.is_recoverable")
+    match kind
+        RssNotXml(_)             => false
+        RssRdfRefused            => false
+        RssAtomDraftRefused      => false
+        RssNotJsonFeed(_)        => false
+        RssNoFeedElement(_)      => true
+        RssUnsupportedVersion(_) => true
+        RssBadJsonMember(_, _)   => true
+        RssStrictNote(_)         => true
+        RssTooLarge(_)           => true
+        RssTooDeep(_)            => true
+        RssNotWritable(_, _)     => true
+        RssUnescapable(_)        => true
 
 // The notes in `notes` whose `entry` is `index`, in order.
 //
@@ -301,7 +393,7 @@ pub fn is_recoverable(kind: RssFaultKind) -> Bool []
 //     println("${list.len(rsserror.notes_for_entry([], 0))}")
 // ```
 pub fn notes_for_entry(notes: [RssNote], index: Int) -> [RssNote] []
-    todo("rss-nv.rsserror.notes_for_entry")
+    list.filter(notes, n => n.entry == index)
 
 // The notes in `notes` whose kind is `kind`, in order.
 //
@@ -313,4 +405,4 @@ pub fn notes_for_entry(notes: [RssNote], index: Int) -> [RssNote] []
 //     println("${list.len(rsserror.notes_of_kind([], RssNoteBadDate))}")
 // ```
 pub fn notes_of_kind(notes: [RssNote], kind: RssNoteKind) -> [RssNote] []
-    todo("rss-nv.rsserror.notes_of_kind")
+    list.filter(notes, n => n.kind == kind)

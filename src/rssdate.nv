@@ -1,8 +1,6 @@
 // rssdate.nv — the date strings three formats disagree about, and the
 // tolerant parse feedparser is famous for.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY THIS IS NOT calendar-nv's JOB.  calendar-nv parses ISO 8601 and
 // RFC 3339, correctly and strictly, and it should keep doing exactly
 // that: a date library whose parser accepts `Sun, 19 May 2002 15:21:36
@@ -31,9 +29,247 @@
 // both halves so a read-then-write does not change bytes that were
 // right.
 
+use std.list
+use std.str
 use civil
+use iso8601
+use strfmt
 use rssfeed
 use rsserror
+
+// The first three letters of a word, lower cased, or the whole word
+// when it is shorter than that.  Every name a date is written with is
+// matched on those three, so `Sept`, `SEP` and `September` agree.
+fn first_three(word: Str) -> Str
+    let bare = str.lower(str.trim(word))
+    if str.len(bare) < 3
+        return bare
+    str.slice(bare, 0, 3)
+
+// True for every spelling of a weekday a feed writes in front of a
+// date, the comma included.
+fn is_day_name(word: Str) -> Bool
+    let three = first_three(word)
+    three == "sun" or three == "mon" or three == "tue" or three == "wed"
+        or three == "thu" or three == "fri" or three == "sat"
+
+// The month a name names, counted from one, or `None` when it is not a
+// month name.  `%b` in a format string reads one the same way; this is
+// here because `%a` refuses a weekday that disagrees with the date, and
+// the RFC 822 day name has to be dropped before `strfmt` sees it.
+fn month_of_name(word: Str) -> ?Int
+    let three = first_three(word)
+    let names = ["jan", "feb", "mar", "apr", "may", "jun",
+                 "jul", "aug", "sep", "oct", "nov", "dec"]
+    var i = 0
+    while i < list.len(names)
+        if names[i] == three
+            return Some(i + 1)
+        i = i + 1
+    None
+
+// The text with a day name in front of it removed.  RFC 822 makes the
+// name optional and unchecked and asctime makes it mandatory, and a
+// feed whose day name disagrees with its date has a wrong name and a
+// right date far more often than the reverse.
+fn without_day_name(s: Str) -> Str
+    let text = str.trim(s)
+    let cut = str.index(text, " ") ?? str.len(text)
+    if not is_day_name(str.slice(text, 0, cut))
+        return text
+    str.trim(str.slice(text, cut, str.len(text)))
+
+// A clock of the day, or `None`.  The parse is calendar-nv's; this
+// flattens its refusal into the `?` the shapes are written with.
+fn clock_of(text: Str) -> ?CivilTime
+    match iso8601.parse_time(text)
+        Ok(t)  => Some(t)
+        Err(_) => None
+
+// The year an RFC 822 token names: four digits as written, two digits
+// widened under RFC 2822 § 4.3, and nothing else.  `two_digit` is the
+// shape's decision, so the four-digit shape refuses `02` rather than
+// widening a number that may never have been a year.
+fn rfc822_year(text: Str, two_digit: Bool) -> ?Int
+    let Some(n) = str.to_int(text) else
+        return None
+    if str.len(text) == 4
+        return Some(n)
+    if two_digit and str.len(text) == 2
+        return Some(widen_year(n))
+    None
+
+// A numeric zone — `+0130`, `-0800` — as minutes east of UTC, or `None`
+// when the token is not one.
+fn numeric_zone(text: Str) -> ?Int
+    if str.len(text) != 5
+        return None
+    let Some(hh) = str.to_int(str.slice(text, 1, 3)) else
+        return None
+    let Some(mm) = str.to_int(str.slice(text, 3, 5)) else
+        return None
+    let sign = str.slice(text, 0, 1)
+    if sign == "+"
+        return Some(hh * 60 + mm)
+    if sign == "-"
+        return Some(0 - hh * 60 - mm)
+    None
+
+// Whether every byte of `text` is an ASCII letter, which is what tells
+// an archaic zone word from a token that is not a zone at all.
+fn letters_only(text: Str) -> Bool
+    if str.len(text) == 0
+        // cov: skip — zone_minutes answers an empty token before it asks for letters
+        return false
+    var i = 0
+    while i < str.len(text)
+        let b = str.byte_at_or(text, i, 0)
+        if not (b >= 'A' and b <= 'Z') and not (b >= 'a' and b <= 'z')
+            return false
+        i = i + 1
+    true
+
+// The minutes east a zone token names: the alphabetic table, or a
+// numeric offset.  An unknown word is `+0000`, which is what RFC 822
+// § 5.2 says to read one as, and the reader files the note about it.
+fn zone_minutes(text: Str) -> ?Int
+    if text == ""
+        return Some(0)
+    if let Some(m) = zone_offset(text)
+        return Some(m)
+    if let Some(m) = numeric_zone(text)
+        return Some(m)
+    if letters_only(text)
+        return Some(0)
+    None
+
+// The fields of an RFC 822 stamp as a stamp, or `None` when any of them
+// is not the thing it has to be.
+fn rfc822_at(day_text: Str, month_text: Str, year_text: Str, clock_text: Str, zone_text: Str,
+             two_digit: Bool) -> ?rssfeed.RssStamp
+    let Some(day) = str.to_int(day_text) else
+        return None
+    let Some(month) = month_of_name(month_text) else
+        return None
+    let Some(year) = rfc822_year(year_text, two_digit) else
+        return None
+    let Some(t) = clock_of(clock_text) else
+        return None
+    let Some(offset) = zone_minutes(zone_text) else
+        return None
+    let Ok(d) = civil.date(year, month, day) else
+        return None
+    Some(rssfeed.stamp(civil.datetime(d, t), offset))
+
+// One RFC 822 stamp: a day, a month name, a year, a clock, and a zone
+// the format leaves off as often as it writes it.  The day name is
+// already gone.
+fn rfc822_shaped(s: Str, two_digit: Bool) -> ?rssfeed.RssStamp
+    let words = list.filter(str.split(without_day_name(s), " "), w => w != "")
+    match words
+        [day_text, month_text, year_text, clock_text]            =>
+            rfc822_at(day_text, month_text, year_text, clock_text,
+                      "", two_digit)
+        [day_text, month_text, year_text, clock_text, zone_text] =>
+            rfc822_at(day_text, month_text, year_text, clock_text,
+                      zone_text, two_digit)
+        _                                                        => None
+
+// A shape `strfmt` can read, as a stamp.  Every shape it reads has no
+// offset in it, and a feed that wrote none wrote UTC.
+fn stamp_shaped(text: Str, fmt: Str) -> ?rssfeed.RssStamp
+    match strfmt.parse(text, fmt)
+        Ok(dt) => Some(rssfeed.stamp(dt, 0))
+        Err(_) => None
+
+// The tail of a basic-format stamp: nothing or `Z` is UTC, and anything
+// else has to be a numeric offset.
+fn basic_zone(tail: Str) -> ?Int
+    if tail == "" or tail == "Z" or tail == "z"
+        return Some(0)
+    numeric_zone(tail)
+
+// `20020519T152136Z`, the ISO 8601 basic format: no separators, and an
+// optional offset on the end of it.
+fn basic_shaped(s: Str) -> ?rssfeed.RssStamp
+    let text = str.trim(s)
+    if str.len(text) < 15
+        return None
+    if str.slice(text, 8, 9) != "T" and str.slice(text, 8, 9) != "t"
+        return None
+    let Some(year) = str.to_int(str.slice(text, 0, 4)) else
+        return None
+    let Some(month) = str.to_int(str.slice(text, 4, 6)) else
+        return None
+    let Some(day) = str.to_int(str.slice(text, 6, 8)) else
+        return None
+    let Some(hour) = str.to_int(str.slice(text, 9, 11)) else
+        return None
+    let Some(minute) = str.to_int(str.slice(text, 11, 13)) else
+        return None
+    let Some(second) = str.to_int(str.slice(text, 13, 15)) else
+        return None
+    let Some(offset) = basic_zone(str.slice(text, 15, str.len(text))) else
+        return None
+    let Ok(d) = civil.date(year, month, day) else
+        return None
+    let Ok(t) = civil.time_of(hour, minute, second, 0) else
+        return None
+    Some(rssfeed.stamp(civil.datetime(d, t), offset))
+
+// RFC 3339 through calendar-nv's parser, which answers the offset
+// beside the date-time and refuses a string that has none.
+fn rfc3339_shaped(s: Str) -> ?rssfeed.RssStamp
+    match iso8601.parse_rfc3339(str.trim(s))
+        Ok(pair) =>
+            let (at, offset) = pair
+            Some(rssfeed.stamp(at, offset))
+        Err(_)   => None
+
+// Which of the eight shapes `s` is, by its index in `formats()`.  Both
+// `parse_any` and `shape_of` walk this one function, so the list and
+// the order it claims cannot drift apart.
+fn shape_at(s: Str, i: Int) -> ?rssfeed.RssStamp
+    if i == 0
+        return rfc3339_shaped(s)
+    if i == 1
+        return rfc822_shaped(s, false)
+    if i == 2
+        return rfc822_shaped(s, true)
+    if i == 3
+        return stamp_shaped(without_day_name(s), "%b %d %H:%M:%S %Y")
+    if i == 4
+        if let Some(st) = stamp_shaped(str.trim(s), "%Y-%m-%dT%H:%M:%S")
+            return Some(st)
+        return stamp_shaped(str.trim(s), "%Y-%m-%d %H:%M:%S")
+    if i == 5
+        return stamp_shaped(without_day_name(s), "%b %d, %Y")
+    if i == 6
+        return stamp_shaped(str.trim(s), "%Y-%m-%d")
+    basic_shaped(s)
+
+// `+0000`, `-0800`, `+0130`: the numeric offset an RFC 2822 stamp
+// writes, and the only spelling this module writes, because the
+// alphabetic zones are obsolete and a reader may not honour one.
+fn offset_text(minutes: Int) -> Str
+    var rest = minutes
+    var sign = "+"
+    if minutes < 0
+        sign = "-"
+        rest = 0 - minutes
+    "${sign}${pad2(rest / 60)}${pad2(rest % 60)}"
+
+// Two digits, zero filled — what a stamp writes for everything but the
+// day of the month.
+fn pad2(n: Int) -> Str
+    str.pad_left(str.from_int(n), 2, "0")
+
+// The fault a date that will not parse answers.  A stamp is optional on
+// every field that holds one, so the note a lenient read would have
+// filed is carried whole rather than the read stopping.
+fn bad_date(text: Str) -> rsserror.RssFault
+    rsserror.fault(RssStrictNote(rsserror.note(RssNoteBadDate, 0, 0 - 1, text)),
+                   0, 0 - 1)
 
 // The shapes `parse_any` tries, in order, as strings a person can
 // read: `RFC 3339`, `RFC 822 with a four-digit year`, `RFC 822 with a
@@ -49,7 +285,14 @@ use rsserror
 //     println("${list.len(rssdate.formats())}")
 // ```
 pub fn formats() -> [Str] []
-    todo("rss-nv.rssdate.formats")
+    ["RFC 3339",
+     "RFC 822 with a four-digit year",
+     "RFC 822 with a two-digit year",
+     "asctime",
+     "an ISO 8601 date and time with no offset",
+     "a US-style long date",
+     "a bare ISO 8601 date",
+     "the ISO 8601 basic format"]
 
 // RFC 822 § 5, as amended by RFC 2822: `Sun, 19 May 2002 15:21:36
 // GMT`, `19 May 2002 15:21:36 -0800`.
@@ -69,7 +312,11 @@ pub fn formats() -> [Str] []
 //         Err(_) => println("no")
 // ```
 pub fn parse_rfc822(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
-    todo("rss-nv.rssdate.parse_rfc822")
+    if let Some(st) = rfc822_shaped(s, false)
+        return Ok(st)
+    if let Some(st) = rfc822_shaped(s, true)
+        return Ok(st)
+    Err(bad_date(s))
 
 // RFC 3339, which is what Atom's `atom:updated` and JSON Feed's
 // `date_published` specify. calendar-nv's parser with the offset kept.
@@ -83,7 +330,9 @@ pub fn parse_rfc822(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
 //         Err(_) => println("no")
 // ```
 pub fn parse_rfc3339(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
-    todo("rss-nv.rssdate.parse_rfc3339")
+    match rfc3339_shaped(s)
+        Some(st) => Ok(st)
+        None     => Err(bad_date(s))
 
 // Every shape in `formats()`, tried in order; the first that matches
 // wins.
@@ -102,7 +351,12 @@ pub fn parse_rfc3339(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
 //         Err(_) => println("no")
 // ```
 pub fn parse_any(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
-    todo("rss-nv.rssdate.parse_any")
+    var i = 0
+    while i < list.len(formats())
+        if let Some(st) = shape_at(s, i)
+            return Ok(st)
+        i = i + 1
+    Err(bad_date(s))
 
 // Which of `formats()` `s` matches, as an index into that list, or
 // `None`.
@@ -119,7 +373,12 @@ pub fn parse_any(s: Str) -> Result<rssfeed.RssStamp, rsserror.RssFault> []
 //         None    => println("none")
 // ```
 pub fn shape_of(s: Str) -> ?Int []
-    todo("rss-nv.rssdate.shape_of")
+    var i = 0
+    while i < list.len(formats())
+        if let Some(_) = shape_at(s, i)
+            return Some(i)
+        i = i + 1
+    None
 
 // A stamp back out as RFC 822, which is what an RSS 2.0 writer emits:
 // `Sun, 19 May 2002 15:21:36 +0000`.
@@ -142,7 +401,12 @@ pub fn shape_of(s: Str) -> ?Int []
 //         Err(_) => println("no")
 // ```
 pub fn format_rfc822(st: rssfeed.RssStamp) -> Str []
-    todo("rss-nv.rssdate.format_rfc822")
+    // The format is a constant, so the refusal is unreachable.
+    let clock = match strfmt.format(st.at, "%a, %d %b %Y %H:%M:%S")
+        Ok(s)  => s
+        // cov: skip — the format is a constant, so strfmt cannot refuse it
+        Err(_) => ""
+    "${clock} ${offset_text(st.offset_min)}"
 
 // A stamp back out as RFC 3339, which is what an Atom or JSON Feed
 // writer emits: `2002-05-19T15:21:36-08:00`.
@@ -160,7 +424,7 @@ pub fn format_rfc822(st: rssfeed.RssStamp) -> Str []
 //         Err(_) => println("no")
 // ```
 pub fn format_rfc3339(st: rssfeed.RssStamp) -> Str []
-    todo("rss-nv.rssdate.format_rfc3339")
+    iso8601.format_rfc3339(st.at, st.offset_min)
 
 // The offset in minutes an RFC 822 alphabetic zone names — `UT` and
 // `GMT` are `0`, `EST` is `-300`, `EDT` is `-240`, and the single
@@ -180,7 +444,22 @@ pub fn format_rfc3339(st: rssfeed.RssStamp) -> Str []
 //         None    => println("unknown")
 // ```
 pub fn zone_offset(name: Str) -> ?Int []
-    todo("rss-nv.rssdate.zone_offset")
+    let zone = str.upper(str.trim(name))
+    match zone
+        "UT"  => Some(0)
+        "GMT" => Some(0)
+        "EST" => Some(0 - 300)
+        "EDT" => Some(0 - 240)
+        "CST" => Some(0 - 360)
+        "CDT" => Some(0 - 300)
+        "MST" => Some(0 - 420)
+        "MDT" => Some(0 - 360)
+        "PST" => Some(0 - 480)
+        "PDT" => Some(0 - 420)
+        _     =>
+            if str.len(zone) == 1
+                return Some(0)
+            None
 
 // The four-digit year a two-digit one means, under RFC 2822 § 4.3:
 // `00`–`49` are `2000`–`2049` and `50`–`99` are `1950`–`1999`.
@@ -197,7 +476,9 @@ pub fn zone_offset(name: Str) -> ?Int []
 //     println("${rssdate.widen_year(97)}")
 // ```
 pub fn widen_year(two: Int) -> Int []
-    todo("rss-nv.rssdate.widen_year")
+    if two < 50
+        return 2000 + two
+    1900 + two
 
 // The instant `st` names, as seconds since the Unix epoch — the wall
 // clock moved by the offset.
@@ -219,4 +500,5 @@ pub fn widen_year(two: Int) -> Int []
 //         Err(_) => println("no")
 // ```
 pub fn epoch_seconds(st: rssfeed.RssStamp) -> Int []
-    todo("rss-nv.rssdate.epoch_seconds")
+    civil.epoch_day(st.at.date) * 86400 + st.at.time.hour * 3600
+        + st.at.time.minute * 60 + st.at.time.second - st.offset_min * 60

@@ -1,8 +1,6 @@
 // rsswrite.nv — a feed back out, in any of the three formats, appended
 // to a buffer the caller owns.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // NOTHING HERE WRITES.  Every function takes the buffer to append to
 // and answers it back, so a site generator producing a feed and three
 // thousand pages keeps one buffer, and a test asserts on bytes with no
@@ -37,8 +35,906 @@
 // dropped field and a note — for the caller who genuinely wants RSS
 // 2.0 and has read the list.
 
+use std.bytes
+use std.list
+use std.str
+use rssdate
 use rsserror
 use rssfeed
+use rssjson
+use xmlparse
+use xmlwrite
+
+// Text with the character-data escapes xml-nv applies: `&`, `<` and
+// `>`, and a carriage return as a numeric reference.  The rules are
+// `xmlwrite`'s, because they are three rules rather than one and the
+// attribute case is not the character-data case.
+fn escaped(text: Str) -> Str
+    bytes.to_str(bytes.from_byte_list(xmlwrite.write_text([], text)))
+
+// An attribute value escaped for the double quote it will sit in.
+fn escaped_attr(value: Str) -> Str
+    bytes.to_str(bytes.from_byte_list(xmlwrite.write_attr_value([], value, 34)))
+
+// ` name="value"`, one attribute of an element to be opened.
+fn attr(name: Str, value: Str) -> Str
+    let quoted = escaped_attr(value)
+    " ${name}=\"${quoted}\""
+
+// One line at a nesting level: indented and ended with a line feed.  An
+// indent of `0` writes no whitespace at all, which is what a wire
+// format wants.
+fn line(level: Int, text: Str, o: RssWriteOptions) -> Str
+    if o.indent == 0
+        return text
+    str.repeat(" ", level * o.indent) + text + "\n"
+
+// The XML declaration, or nothing when the options say not.
+fn declared(o: RssWriteOptions) -> Str
+    if not o.declaration
+        return ""
+    bytes.to_str(bytes.from_byte_list(xmlwrite.write_declaration([], None)))
+
+// One element holding text.
+fn el(level: Int, name: Str, text: Str, o: RssWriteOptions) -> Str
+    line(level, "<${name}>${escaped(text)}</${name}>", o)
+
+// One element with attributes and no text.
+fn empty_el(level: Int, name: Str, attrs: [Str], o: RssWriteOptions) -> Str
+    let held = str.join(attrs, "")
+    line(level, "<${name}${held}/>", o)
+
+// One element with attributes, holding text.
+fn el_attr(level: Int, name: Str, attrs: [Str], text: Str, o: RssWriteOptions) -> Str
+    let held = str.join(attrs, "")
+    line(level, "<${name}${held}>${escaped(text)}</${name}>", o)
+
+// One opening tag on its own line, for an element whose children are
+// each written as a line of their own.
+fn open_el(level: Int, name: Str, attrs: [Str], o: RssWriteOptions) -> Str
+    let held = str.join(attrs, "")
+    line(level, "<${name}${held}>", o)
+
+// One closing tag on its own line.
+fn close_el(level: Int, name: Str, o: RssWriteOptions) -> Str
+    line(level, "</${name}>", o)
+
+// `out` with the bytes of `text` after what it already held.  A public
+// writer appends a whole document at once, so a feed of forty
+// thousand entries is one list copy rather than forty thousand.
+fn appended(out: [u8], text: Str) -> [u8]
+    let tail = bytes.to_byte_list(bytes.from_str(text))
+    let whole = list.concat(out, tail)
+    whole
+
+// How many bytes the character at `i` takes, or `None` when it is not
+// one character XML 1.0 allows.  `xmlparse` decides which code points are
+// characters; the UTF-8 walk is here because what a writer needs is the
+// position it refuses over.
+fn char_size(text: Str, i: Int) -> ?Int
+    let first = str.byte_at_or(text, i, 0)
+    if first < 128
+        if xmlparse.is_xml_char(first)
+            return Some(1)
+        return None
+    var need = 0
+    var code = 0
+    match first
+        194..=223 =>
+            need = 1
+            code = first & 31
+        224..=239 =>
+            need = 2
+            code = first & 15
+        240..=244 =>
+            need = 3
+            code = first & 7
+        _         =>
+            return None
+    var k = 1
+    while k <= need
+        let b = str.byte_at_or(text, i + k, 0)
+        if (b & 192) != 128
+            return None
+        code = (code << 6) | (b & 63)
+        k = k + 1
+    if need == 2 and code < 2048
+        return None
+    if need == 3 and code < 65536
+        return None
+    if not xmlparse.is_xml_char(code)
+        return None
+    Some(need + 1)
+
+// The byte offset of the first character in `text` that XML cannot
+// carry, or `None`.  `xmlwrite` writes U+FFFD in its place; a writer that
+// did the same would be silently changing the publisher's text, so the
+// position is asked for and the write is refused instead.
+fn bad_char(text: Str) -> ?Int
+    var i = 0
+    let n = str.len(text)
+    while i < n
+        let Some(size) = char_size(text, i) else
+            return Some(i)
+        i = i + size
+    None
+
+// A write refused over one string, or None.
+fn char_fault(text: Str, entry: Int) -> ?rsserror.RssFault
+    let Some(bad) = bad_char(text) else
+        return None
+    Some(rsserror.fault(RssUnescapable(bad), 0, entry))
+
+// The first of a group of strings that XML cannot carry, or None.
+fn strings_fault(strings: [Str], entry: Int) -> ?rsserror.RssFault
+    for s in strings
+        if let Some(x) = char_fault(s, entry)
+            return Some(x)
+    None
+
+// Every string of a link that an XML write would put in the document.
+fn links_strings(links: [rssfeed.RssLink]) -> [Str]
+    var out: [Str] = []
+    for l in links
+        list.push(out, l.href)
+        list.push(out, l.mime)
+        list.push(out, l.title)
+        list.push(out, l.hreflang)
+    out
+
+// Every string of a person that an XML write would put in the document.
+fn people_strings(people: [rssfeed.RssPerson]) -> [Str]
+    var out: [Str] = []
+    for p in people
+        list.push(out, p.name)
+        list.push(out, p.email)
+        list.push(out, p.uri)
+    out
+
+// Every string of a category that an XML write would put in the
+// document.
+fn categories_strings(cs: [rssfeed.RssCategory]) -> [Str]
+    var out: [Str] = []
+    for c in cs
+        list.push(out, c.term)
+        list.push(out, c.scheme)
+        list.push(out, c.label)
+    out
+
+// Every string of an enclosure that an XML write would put in the
+// document.
+fn enclosures_strings(items: [rssfeed.RssEnclosure]) -> [Str]
+    var out: [Str] = []
+    for a in items
+        list.push(out, a.url)
+        list.push(out, a.mime)
+        list.push(out, a.title)
+    out
+
+// The fault the feed's own fields would be refused over, or None.
+fn feed_char_fault(f: rssfeed.RssFeed) -> ?rsserror.RssFault
+    var strings: [Str] = [f.id, f.title.text, f.generator, f.icon, f.logo,
+                          f.language, f.next_url]
+    if let Some(t) = f.subtitle
+        list.push(strings, t.text)
+    if let Some(t) = f.rights
+        list.push(strings, t.text)
+    list.append(strings, links_strings(f.links))
+    list.append(strings, people_strings(f.authors))
+    list.append(strings, people_strings(f.contributors))
+    list.append(strings, categories_strings(f.categories))
+    strings_fault(strings, 0 - 1)
+
+// The fault one entry would be refused over, or None.  The entry index
+// travels with the fault because "bad string, entry 41" is actionable
+// and "bad string" is not.
+fn entry_char_fault(e: rssfeed.RssEntry, index: Int) -> ?rsserror.RssFault
+    var strings: [Str] = [e.id, e.title.text, e.source_id, e.url,
+                          e.external_url, e.image, e.banner_image, e.lang]
+    if let Some(t) = e.summary
+        list.push(strings, t.text)
+    if let Some(t) = e.content
+        list.push(strings, t.text)
+    if let Some(t) = e.rights
+        list.push(strings, t.text)
+    list.append(strings, links_strings(e.links))
+    list.append(strings, people_strings(e.authors))
+    list.append(strings, people_strings(e.contributors))
+    list.append(strings, categories_strings(e.categories))
+    list.append(strings, enclosures_strings(e.enclosures))
+    strings_fault(strings, index)
+
+// The link relations an RSS 2.0 write has an element for: the one
+// `<link>`, the borrowed `<atom:link rel="self">`, and `<enclosure>`.
+fn rss_rel_ok(rel: Str) -> Bool
+    rel == "alternate" or rel == "self" or rel == "enclosure"
+
+// The link relations a JSON Feed write has a member for: `self` is
+// `feed_url`, `next` is `next_url`, and `alternate` is an item's `url`.
+fn json_rel_ok(rel: Str) -> Bool
+    rel == "alternate" or rel == "next" or rel == "self"
+
+// One refusal, built.  `entry` is the index it is about, or -1 for the
+// feed itself.
+fn not_writable(field: Str, target: rssfeed.RssFormat, entry: Int) -> rsserror.RssFault
+    rsserror.fault(RssNotWritable(field, target), 0, entry)
+
+// Why an RSS 2.0 write would lose something of the feed's own fields.
+// One fault per field, so a caller that has read the list knows every
+// thing it would drop rather than only the first.
+fn rss_feed_problems(f: rssfeed.RssFeed) -> [rsserror.RssFault]
+    var out: [rsserror.RssFault] = []
+    if f.title.kind == RssTextXhtml
+        list.push(out, not_writable("title", RssFormatRss20, 0 - 1))
+    if let Some(t) = f.subtitle
+        if t.kind == RssTextXhtml
+            list.push(out, not_writable("subtitle", RssFormatRss20, 0 - 1))
+    if let Some(t) = f.rights
+        if t.kind == RssTextXhtml
+            list.push(out, not_writable("rights", RssFormatRss20, 0 - 1))
+    if f.id != "" and f.id != rssfeed.self_url(f)
+        list.push(out, not_writable("id", RssFormatRss20, 0 - 1))
+    if list.len(f.contributors) > 0
+        list.push(out, not_writable("contributors", RssFormatRss20, 0 - 1))
+    for l in f.links
+        if not rss_rel_ok(l.rel)
+            list.push(out, not_writable("links", RssFormatRss20, 0 - 1))
+    out
+
+// Why an RSS 2.0 write would lose something of one entry.
+fn rss_entry_problems(e: rssfeed.RssEntry, index: Int) -> [rsserror.RssFault]
+    var out: [rsserror.RssFault] = []
+    if e.title.kind == RssTextXhtml
+        list.push(out, not_writable("title", RssFormatRss20, index))
+    if let Some(t) = e.summary
+        if t.kind == RssTextXhtml
+            list.push(out, not_writable("summary", RssFormatRss20, index))
+    if let Some(t) = e.content
+        if t.kind == RssTextXhtml
+            list.push(out, not_writable("content", RssFormatRss20, index))
+    if let Some(t) = e.rights
+        if t.kind == RssTextXhtml
+            list.push(out, not_writable("rights", RssFormatRss20, index))
+    if let Some(_) = e.updated
+        list.push(out, not_writable("updated", RssFormatRss20, index))
+    if list.len(e.contributors) > 0
+        list.push(out, not_writable("contributors", RssFormatRss20, index))
+    for l in e.links
+        if not rss_rel_ok(l.rel)
+            list.push(out, not_writable("links", RssFormatRss20, index))
+    out
+
+// Why a JSON Feed write would lose something of the feed's own fields.
+fn json_feed_problems(f: rssfeed.RssFeed) -> [rsserror.RssFault]
+    var out: [rsserror.RssFault] = []
+    for c in f.categories
+        if c.scheme != ""
+            list.push(out, not_writable("categories.scheme", RssFormatJson11, 0 - 1))
+    for l in f.links
+        if l.hreflang != ""
+            list.push(out, not_writable("links.hreflang", RssFormatJson11, 0 - 1))
+        if not json_rel_ok(l.rel)
+            list.push(out, not_writable("links.rel", RssFormatJson11, 0 - 1))
+    if list.len(f.contributors) > 0
+        list.push(out, not_writable("contributors", RssFormatJson11, 0 - 1))
+    if let Some(_) = f.rights
+        list.push(out, not_writable("rights", RssFormatJson11, 0 - 1))
+    if f.ttl_minutes != 0
+        list.push(out, not_writable("ttl_minutes", RssFormatJson11, 0 - 1))
+    out
+
+// Why a JSON Feed write would lose something of one entry.
+fn json_entry_problems(e: rssfeed.RssEntry, index: Int) -> [rsserror.RssFault]
+    var out: [rsserror.RssFault] = []
+    for c in e.categories
+        if c.scheme != ""
+            list.push(out, not_writable("categories.scheme", RssFormatJson11, index))
+    for l in e.links
+        if l.hreflang != ""
+            list.push(out, not_writable("links.hreflang", RssFormatJson11, index))
+        if not json_rel_ok(l.rel)
+            list.push(out, not_writable("links.rel", RssFormatJson11, index))
+    if list.len(e.contributors) > 0
+        list.push(out, not_writable("contributors", RssFormatJson11, index))
+    if let Some(_) = e.rights
+        list.push(out, not_writable("rights", RssFormatJson11, index))
+    out
+
+// The feed-level refusals of one target.  Atom has none: everything
+// this package models, Atom can say.
+fn feed_problems(f: rssfeed.RssFeed, target: rssfeed.RssFormat) -> [rsserror.RssFault]
+    match target
+        RssFormatRss20  => rss_feed_problems(f)
+        RssFormatJson11 => json_feed_problems(f)
+        _               => []
+
+// The refusals one entry carries for one target.
+fn entry_problems(e: rssfeed.RssEntry, target: rssfeed.RssFormat, index: Int) -> [rsserror.RssFault]
+    match target
+        RssFormatRss20  => rss_entry_problems(e, index)
+        RssFormatJson11 => json_entry_problems(e, index)
+        _               => []
+
+// Every refusal the feed's entries carry, with their indices, so a
+// fault names the item a caller has to look at.
+fn entry_problems_all(f: rssfeed.RssFeed, target: rssfeed.RssFormat) -> [rsserror.RssFault]
+    var out: [rsserror.RssFault] = []
+    var i = 0
+    for e in f.entries
+        for p in entry_problems(e, target, i)
+            list.push(out, p)
+        i = i + 1
+    out
+
+// The feed's own first refusal, or None — and None for every lossy
+// write, which drops what it cannot carry rather than refusing.
+fn feed_refusal(f: rssfeed.RssFeed, target: rssfeed.RssFormat,
+                o: RssWriteOptions) -> ?rsserror.RssFault
+    if o.lossy
+        return None
+    list.first(feed_problems(f, target))
+
+// One entry's first refusal, or None for a lossy write.
+fn entry_refusal(e: rssfeed.RssEntry, target: rssfeed.RssFormat, o: RssWriteOptions,
+                 index: Int) -> ?rsserror.RssFault
+    if o.lossy
+        return None
+    list.first(entry_problems(e, target, index))
+
+// The feed with `url` as its only `self` link, or `f` itself when
+// `url` is empty.  The options' own address has to reach the value
+// somewhere, and every format but RSS states it as that link.
+fn with_self(f: rssfeed.RssFeed, url: Str) -> rssfeed.RssFeed
+    if url == ""
+        return f
+    var links: [rssfeed.RssLink] = [rssfeed.link_full(url, "self", "", "", "", 0)]
+    for l in f.links
+        if l.rel != "self"
+            list.push(links, l)
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: f.icon,
+        logo: f.logo,
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: f.next_url,
+        expired: f.expired,
+        entries: f.entries }
+
+// The entries a whole-feed write writes: every one in the feed's own
+// order, or the newest `max_entries` of them by `entry_when`.
+fn entries_to_write(f: rssfeed.RssFeed, o: RssWriteOptions) -> [rssfeed.RssEntry]
+    if o.max_entries <= 0
+        return f.entries[:]
+    let newest = rssfeed.sorted_entries(f)
+    if list.len(newest) <= o.max_entries
+        return newest
+    list.slice(newest, 0, o.max_entries)
+
+// The text of an `RssText` as an RSS element holds it.  RSS has no way
+// to say a description is live markup, so a lossy write drops XHTML
+// rather than flattening it into escaped text.
+fn rss_plain_text(t: rssfeed.RssText, o: RssWriteOptions) -> Str
+    if t.kind == RssTextXhtml and o.lossy
+        return ""
+    t.text
+
+// The feed's `<description>`: its subtitle, or nothing.
+fn rss_subtitle(f: rssfeed.RssFeed, o: RssWriteOptions) -> Str
+    if let Some(t) = f.subtitle
+        return rss_plain_text(t, o)
+    ""
+
+// The feed's own address for the borrowed `<atom:link rel="self">`:
+// the options' when set, the feed's own otherwise.
+fn rss_self(f: rssfeed.RssFeed, o: RssWriteOptions) -> Str
+    if o.self_url != ""
+        return o.self_url
+    rssfeed.self_url(f)
+
+// What to write as the generator: the options' when set, the feed's
+// own otherwise.
+fn generator_of(f: rssfeed.RssFeed, o: RssWriteOptions) -> Str
+    if o.generator != ""
+        return o.generator
+    f.generator
+
+// A person in RSS's `address (Name)` shape, which is the shape the
+// reader splits back apart.
+fn person_line(p: rssfeed.RssPerson) -> Str
+    if p.name == ""
+        return p.email
+    if p.email == ""
+        return p.name
+    "${p.email} (${p.name})"
+
+// One RSS `<category>`, whose `domain` attribute carries the scheme.
+fn rss_category(level: Int, c: rssfeed.RssCategory, o: RssWriteOptions) -> Str
+    var attrs: [Str] = []
+    if c.scheme != ""
+        list.push(attrs, attr("domain", c.scheme))
+    el_attr(level, "category", attrs, c.term, o)
+
+// An Atom `<link>`'s attributes, which both XML writers use: RSS
+// borrows the element wherever its own vocabulary runs out.
+fn link_attrs(l: rssfeed.RssLink) -> [Str]
+    var attrs: [Str] = [attr("href", l.href), attr("rel", l.rel)]
+    if l.mime != ""
+        list.push(attrs, attr("type", l.mime))
+    if l.title != ""
+        list.push(attrs, attr("title", l.title))
+    if l.hreflang != ""
+        list.push(attrs, attr("hreflang", l.hreflang))
+    if l.length > 0
+        list.push(attrs, attr("length", str.from_int(l.length)))
+    attrs
+
+// An RSS `<enclosure>`'s attributes.  RSS 2.0 requires `url`, `type`
+// and `length`, and the reader reads a missing `type` back as empty.
+fn rss_enclosure_attrs(a: rssfeed.RssEnclosure) -> [Str]
+    var attrs: [Str] = [attr("url", a.url)]
+    if a.mime != ""
+        list.push(attrs, attr("type", a.mime))
+    list.push(attrs, attr("length", str.from_int(a.length)))
+    attrs
+
+// An `RssLink` of rel `enclosure` as RSS's `<enclosure>` attributes:
+// the two vocabularies are the same file described twice.
+fn link_enclosure_attrs(l: rssfeed.RssLink) -> [Str]
+    var attrs: [Str] = [attr("url", l.href)]
+    if l.mime != ""
+        list.push(attrs, attr("type", l.mime))
+    list.push(attrs, attr("length", str.from_int(l.length)))
+    attrs
+
+// Whether one of the entry's own `<enclosure>` values already describes
+// the file an `enclosure` link names.  The Atom reader leaves both
+// shapes on the entry, so a write that took each at its word would put
+// the same file in the document twice.
+fn already_enclosed(items: [rssfeed.RssEnclosure], url: Str) -> Bool
+    for a in items
+        if a.url == url
+            return true
+    false
+
+// Whether one of `links` already states `url` as an enclosure, which is
+// the same question asked from the Atom side.
+fn enclosure_linked(links: [rssfeed.RssLink], url: Str) -> Bool
+    for l in links
+        if l.rel == "enclosure" and l.href == url
+            return true
+    false
+
+// Whether `url` is already one of `links` under `rel`, so the one
+// address a link and a plain field both carry is not written twice.
+fn already_linked(links: [rssfeed.RssLink], rel: Str, url: Str) -> Bool
+    if url == ""
+        return true
+    if let Some(l) = rssfeed.link_with_rel(links, rel)
+        return l.href == url
+    false
+
+// The feed's links RSS 2.0 has no element of its own for, written as
+// Atom's `<atom:link>` instead.  The `self` link is written from
+// `rss_self` and the first `alternate` as `<link>`, so both are
+// skipped here.
+fn rss_extra_links(f: rssfeed.RssFeed) -> [rssfeed.RssLink]
+    let site = rssfeed.site_url(f)
+    var out: [rssfeed.RssLink] = []
+    for l in f.links
+        var skip = l.rel == "self"
+        if l.rel == "alternate" and l.href == site
+            skip = true
+        if not skip
+            list.push(out, l)
+    out
+
+// What an RSS `<description>` holds: the summary when the entry has
+// one, the body when it does not, and nothing when the text is XHTML
+// and the write is lossy.
+fn rss_item_description(e: rssfeed.RssEntry, o: RssWriteOptions) -> Str
+    if let Some(t) = e.summary
+        return rss_plain_text(t, o)
+    rss_plain_text(rssfeed.entry_body(e), o)
+
+// The entry's full text as `<content:encoded>`, or the empty string
+// when it is not written.  It is written only beside a summary:
+// `<description>` already holds the body when there is no summary, and
+// a feed that carried a long post twice would be twice the size.
+fn rss_content_text(e: rssfeed.RssEntry, o: RssWriteOptions) -> Str
+    if not o.include_content
+        return ""
+    if let Some(_) = e.summary
+        if let Some(t) = e.content
+            if t.kind == RssTextXhtml and o.lossy
+                return ""
+            return t.text
+    ""
+
+// The RSS 2.0 document as text, up to but not including the first
+// item.
+fn rss_head_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = feed_refusal(f, RssFormatRss20, o)
+        return Err(x)
+    if let Some(x) = feed_char_fault(f)
+        return Err(x)
+    var parts: [Str] = [declared(o)]
+    list.push(parts, open_el(0, "rss", [attr("version", "2.0"),
+                                        attr("xmlns:atom", "http://www.w3.org/2005/Atom"),
+                                        attr("xmlns:content", "http://purl.org/rss/1.0/modules/content/")],
+                                        o))
+    list.push(parts, open_el(1, "channel", [], o))
+    list.push(parts, el(2, "title", rss_plain_text(f.title, o), o))
+    let site = rssfeed.site_url(f)
+    if site != ""
+        list.push(parts, el(2, "link", site, o))
+    list.push(parts, el(2, "description", rss_subtitle(f, o), o))
+    let addr = rss_self(f, o)
+    if addr != ""
+        list.push(parts, empty_el(2, "atom:link", [attr("href", addr),
+                                                   attr("rel", "self"),
+                                                   attr("type", "application/rss+xml")],
+                                                   o))
+    if let Some(st) = f.updated
+        list.push(parts, el(2, "lastBuildDate", rssdate.format_rfc822(st), o))
+    if let Some(st) = f.published
+        list.push(parts, el(2, "pubDate", rssdate.format_rfc822(st), o))
+    if f.language != ""
+        list.push(parts, el(2, "language", f.language, o))
+    if let Some(t) = f.rights
+        list.push(parts, el(2, "copyright", rss_plain_text(t, o), o))
+    if list.len(f.authors) > 0
+        list.push(parts, el(2, "managingEditor", person_line(f.authors[0]), o))
+    let generated = generator_of(f, o)
+    if generated != ""
+        list.push(parts, el(2, "generator", generated, o))
+    if f.ttl_minutes > 0
+        list.push(parts, el(2, "ttl", str.from_int(f.ttl_minutes), o))
+    if f.logo != ""
+        list.push(parts, open_el(2, "image", [], o))
+        list.push(parts, el(3, "url", f.logo, o))
+        list.push(parts, el(3, "title", rss_plain_text(f.title, o), o))
+        list.push(parts, el(3, "link", site, o))
+        list.push(parts, close_el(2, "image", o))
+    for c in f.categories
+        list.push(parts, rss_category(2, c, o))
+    if not already_linked(f.links, "next", f.next_url)
+        list.push(parts, empty_el(2, "atom:link", [attr("href", f.next_url),
+                                                   attr("rel", "next")],
+                                                   o))
+    for l in rss_extra_links(f)
+        list.push(parts, empty_el(2, "atom:link", link_attrs(l), o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// One RSS 2.0 `<item>`.
+fn rss_entry_text(e: rssfeed.RssEntry, o: RssWriteOptions,
+                  index: Int) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = entry_refusal(e, RssFormatRss20, o, index)
+        return Err(x)
+    if let Some(x) = entry_char_fault(e, index)
+        return Err(x)
+    var parts: [Str] = [open_el(2, "item", [], o)]
+    if e.title.text != ""
+        list.push(parts, el(3, "title", rss_plain_text(e.title, o), o))
+    let address = rssfeed.entry_url(e)
+    if address != ""
+        list.push(parts, el(3, "link", address, o))
+    if e.id != ""
+        list.push(parts, el_attr(3, "guid",
+                                 [attr("isPermaLink", str.from_bool(e.id_is_permalink))],
+                                 e.id, o))
+    if let Some(st) = e.published
+        list.push(parts, el(3, "pubDate", rssdate.format_rfc822(st), o))
+    list.push(parts, el(3, "description", rss_item_description(e, o), o))
+    let content = rss_content_text(e, o)
+    if content != ""
+        list.push(parts, el(3, "content:encoded", content, o))
+    if list.len(e.authors) > 0
+        list.push(parts, el(3, "author", person_line(e.authors[0]), o))
+    for c in e.categories
+        list.push(parts, rss_category(3, c, o))
+    for a in e.enclosures
+        list.push(parts, empty_el(3, "enclosure", rss_enclosure_attrs(a), o))
+    for l in e.links
+        if l.rel == "enclosure"
+            if not already_enclosed(e.enclosures, l.href)
+                list.push(parts, empty_el(3, "enclosure", link_enclosure_attrs(l), o))
+        else if l.rel == "self"
+            list.push(parts, empty_el(3, "atom:link", link_attrs(l), o))
+    if e.source_id != ""
+        list.push(parts, el_attr(3, "source", [attr("url", e.source_id)], e.source_id, o))
+    list.push(parts, close_el(2, "item", o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// Everything after the last RSS 2.0 item.
+fn rss_tail_text(o: RssWriteOptions) -> Str
+    let channel = close_el(1, "channel", o)
+    let root = close_el(0, "rss", o)
+    channel + root
+
+// The whole RSS 2.0 document as text.  The three fragment builders
+// above are what this is made of, so a streamed feed and a written one
+// are the same bytes.
+fn rss_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    let head = rss_head_text(f, o)!
+    var parts: [Str] = [head]
+    var i = 0
+    for e in entries_to_write(f, o)
+        list.push(parts, rss_entry_text(e, o, i)!)
+        i = i + 1
+    list.push(parts, rss_tail_text(o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// Atom's `type` attribute for a kind of text.
+fn atom_type(kind: rssfeed.RssTextType) -> Str
+    match kind
+        RssTextPlain => "text"
+        RssTextHtml  => "html"
+        RssTextXhtml => "xhtml"
+
+// The XHTML form of a text construct: live markup inside the wrapper
+// `<div>` RFC 4287 § 3.1 requires, written as it is rather than
+// escaped, because it is markup and not text.
+fn atom_xhtml_el(level: Int, name: Str, attrs: [Str], text: Str, o: RssWriteOptions) -> Str
+    let held = str.join(attrs, "")
+    line(level,
+        "<${name}${held}><div xmlns=\"http://www.w3.org/1999/xhtml\">${text}</div></${name}>",
+        o)
+
+// An Atom text construct: the element, its `type`, and the `xml:lang`
+// and `xml:base` that say how to read what is inside it.
+fn atom_text_el(level: Int, name: Str, t: rssfeed.RssText, o: RssWriteOptions) -> Str
+    var attrs: [Str] = [attr("type", atom_type(t.kind))]
+    if t.lang != ""
+        list.push(attrs, attr("xml:lang", t.lang))
+    if t.base != ""
+        list.push(attrs, attr("xml:base", t.base))
+    if t.kind == RssTextXhtml
+        return atom_xhtml_el(level, name, attrs, t.text, o)
+    el_attr(level, name, attrs, t.text, o)
+
+// One Atom `<author>` or `<contributor>`.
+fn atom_person_el(level: Int, name: Str, p: rssfeed.RssPerson, o: RssWriteOptions) -> Str
+    var parts: [Str] = [open_el(level, name, [], o)]
+    if p.name != ""
+        list.push(parts, el(level + 1, "name", p.name, o))
+    if p.email != ""
+        list.push(parts, el(level + 1, "email", p.email, o))
+    if p.uri != ""
+        list.push(parts, el(level + 1, "uri", p.uri, o))
+    list.push(parts, close_el(level, name, o))
+    str.join(parts, "")
+
+// One Atom `<category>`, where `term` is required and the scheme and
+// the label are attributes rather than separate fields.
+fn atom_category_el(level: Int, c: rssfeed.RssCategory, o: RssWriteOptions) -> Str
+    var attrs: [Str] = [attr("term", c.term)]
+    if c.scheme != ""
+        list.push(attrs, attr("scheme", c.scheme))
+    if c.label != ""
+        list.push(attrs, attr("label", c.label))
+    empty_el(level, "category", attrs, o)
+
+// The Atom document as text, up to but not including the first entry.
+// Nothing is refused: Atom can say everything this package models.
+fn atom_head_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = feed_char_fault(f)
+        return Err(x)
+    let g = with_self(f, o.self_url)
+    var parts: [Str] = [declared(o)]
+    var attrs: [Str] = [attr("xmlns", "http://www.w3.org/2005/Atom")]
+    if g.language != ""
+        list.push(attrs, attr("xml:lang", g.language))
+    list.push(parts, open_el(0, "feed", attrs, o))
+    list.push(parts, atom_text_el(1, "title", g.title, o))
+    if let Some(t) = g.subtitle
+        list.push(parts, atom_text_el(1, "subtitle", t, o))
+    list.push(parts, el(1, "id", g.id, o))
+    if let Some(st) = g.updated
+        list.push(parts, el(1, "updated", rssdate.format_rfc3339(st), o))
+    for l in g.links
+        list.push(parts, empty_el(1, "link", link_attrs(l), o))
+    if not already_linked(g.links, "next", g.next_url)
+        list.push(parts, empty_el(1, "link", [attr("href", g.next_url),
+                                              attr("rel", "next")],
+                                              o))
+    for p in g.authors
+        list.push(parts, atom_person_el(1, "author", p, o))
+    for p in g.contributors
+        list.push(parts, atom_person_el(1, "contributor", p, o))
+    for c in g.categories
+        list.push(parts, atom_category_el(1, c, o))
+    let generated = generator_of(g, o)
+    if generated != ""
+        list.push(parts, el(1, "generator", generated, o))
+    if g.icon != ""
+        list.push(parts, el(1, "icon", g.icon, o))
+    if g.logo != ""
+        list.push(parts, el(1, "logo", g.logo, o))
+    if let Some(t) = g.rights
+        list.push(parts, atom_text_el(1, "rights", t, o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// One Atom `<entry>`.  `e.url` becomes an `alternate` link when the
+// entry has one it did not state as a link, which is the shape the
+// readers leave it in.
+fn atom_entry_text(e: rssfeed.RssEntry, o: RssWriteOptions,
+                   index: Int) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = entry_char_fault(e, index)
+        return Err(x)
+    var parts: [Str] = [open_el(1, "entry", [], o)]
+    list.push(parts, atom_text_el(2, "title", e.title, o))
+    list.push(parts, el(2, "id", e.id, o))
+    if let Some(st) = e.updated
+        list.push(parts, el(2, "updated", rssdate.format_rfc3339(st), o))
+    if let Some(st) = e.published
+        list.push(parts, el(2, "published", rssdate.format_rfc3339(st), o))
+    for l in e.links
+        list.push(parts, empty_el(2, "link", link_attrs(l), o))
+    if not already_linked(e.links, "alternate", e.url)
+        list.push(parts, empty_el(2, "link", [attr("href", e.url),
+                                              attr("rel", "alternate")],
+                                              o))
+    for a in e.enclosures
+        if not enclosure_linked(e.links, a.url)
+            list.push(parts, empty_el(2, "link",
+                                      link_attrs(rssfeed.link_full(a.url, "enclosure", a.mime,
+                                                                   a.title, "", a.length)),
+                                                                   o))
+    if let Some(t) = e.summary
+        list.push(parts, atom_text_el(2, "summary", t, o))
+    if let Some(t) = e.content
+        list.push(parts, atom_text_el(2, "content", t, o))
+    for p in e.authors
+        list.push(parts, atom_person_el(2, "author", p, o))
+    for p in e.contributors
+        list.push(parts, atom_person_el(2, "contributor", p, o))
+    for c in e.categories
+        list.push(parts, atom_category_el(2, c, o))
+    if e.source_id != ""
+        list.push(parts, open_el(2, "source", [], o))
+        list.push(parts, el(3, "id", e.source_id, o))
+        list.push(parts, close_el(2, "source", o))
+    if let Some(t) = e.rights
+        list.push(parts, atom_text_el(2, "rights", t, o))
+    list.push(parts, close_el(1, "entry", o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// The whole Atom document as text.
+fn atom_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    let head = atom_head_text(f, o)!
+    var parts: [Str] = [head]
+    var i = 0
+    for e in entries_to_write(f, o)
+        list.push(parts, atom_entry_text(e, o, i)!)
+        i = i + 1
+    list.push(parts, close_el(0, "feed", o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// Whether a JSON Feed write lays its members out one per line.  The
+// layout is `json.pretty`'s, two spaces to a level, so the option is a
+// yes or no rather than a count.
+fn json_pretty(o: RssWriteOptions) -> Bool
+    o.declaration and o.indent > 0
+
+// A JSON value as the writer serialises it.
+fn json_serialise(v: JsonValueH, o: RssWriteOptions) -> Str
+    if json_pretty(o)
+        return json.pretty(v)
+    json.stringify(v)
+
+// The JSON Feed document up to the first item: the members
+// `to_value` writes, cut where the items array opens so the entries
+// can be appended one at a time.
+fn json_head_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = feed_refusal(f, RssFormatJson11, o)
+        return Err(x)
+    let v = rssjson.to_value(with_self(f, o.self_url))!
+    let whole = json_serialise(v, o)
+    let at = str.index(whole, "\"items\":") ?? 0
+    let cut = str.slice(whole, 0, at + 8)
+    if json_pretty(o)
+        return Ok(cut + " [")
+    Ok(cut + "[")
+
+// One JSON Feed item, with the comma an array member needs before it.
+// The layout has to agree with the head and the tail it sits between,
+// which is why a fragment writer reads the same options the whole-feed
+// one does.
+fn json_entry_text(e: rssfeed.RssEntry, o: RssWriteOptions, index: Int,
+                   first: Bool) -> Result<Str, rsserror.RssFault>
+    if let Some(x) = entry_refusal(e, RssFormatJson11, o, index)
+        return Err(x)
+    let v = rssjson.entry_to_value(e)!
+    let body = json_serialise(v, o)
+    if json_pretty(o)
+        let indent = str.repeat(" ", 4)
+        let held = str.replace_all(body, "\n", "\n" + indent)
+        if first
+            return Ok("\n" + indent + held)
+        return Ok(",\n" + indent + held)
+    if first
+        return Ok(body)
+    Ok("," + body)
+
+// Everything after the last JSON Feed item.
+fn json_tail_text(o: RssWriteOptions) -> Str
+    if json_pretty(o)
+        return "\n  ]\n}"
+    "]}"
+
+// The whole JSON Feed document as text.
+fn json_text(f: rssfeed.RssFeed, o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    let head = json_head_text(f, o)!
+    var parts: [Str] = [head]
+    var i = 0
+    var first = true
+    for e in entries_to_write(f, o)
+        list.push(parts, json_entry_text(e, o, i, first)!)
+        i = i + 1
+        first = false
+    list.push(parts, json_tail_text(o))
+    let whole = str.join(parts, "")
+    Ok(whole)
+
+// The document up to the first entry for any target.
+fn head_text(f: rssfeed.RssFeed, target: rssfeed.RssFormat,
+             o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    match target
+        RssFormatRss20  => rss_head_text(f, o)
+        RssFormatJson11 => json_head_text(f, o)
+        _               => atom_head_text(f, o)
+
+// One entry for any target.
+fn entry_text(e: rssfeed.RssEntry, target: rssfeed.RssFormat, o: RssWriteOptions, index: Int,
+              first: Bool) -> Result<Str, rsserror.RssFault>
+    match target
+        RssFormatRss20  => rss_entry_text(e, o, index)
+        RssFormatJson11 => json_entry_text(e, o, index, first)
+        _               => atom_entry_text(e, o, index)
+
+// Everything after the last entry for any target.
+fn tail_text(target: rssfeed.RssFormat, o: RssWriteOptions) -> Str
+    match target
+        RssFormatRss20  => rss_tail_text(o)
+        RssFormatJson11 => json_tail_text(o)
+        _               => close_el(0, "feed", o)
+
+// The whole document for any target.  `RssFormatUnknown` is what
+// `write` picks when a caller expresses no preference, and that is
+// Atom.
+fn whole_text(f: rssfeed.RssFeed, target: rssfeed.RssFormat,
+              o: RssWriteOptions) -> Result<Str, rsserror.RssFault>
+    match target
+        RssFormatRss20  => rss_text(f, o)
+        RssFormatJson11 => json_text(f, o)
+        _               => atom_text(f, o)
+
+// Whether the buffer's last written byte opens an array, which is what
+// tells a JSON Feed item whether it needs a comma in front of it.
+fn at_item_start(out: [u8]) -> Bool
+    var i = list.len(out) - 1
+    while i >= 0 and (out[i] == ' ' or out[i] == '\n')
+        i = i - 1
+    if i < 0
+        return true
+    out[i] == '['
 
 // How a feed is serialised.
 pub struct RssWriteOptions
@@ -81,7 +977,14 @@ pub struct RssWriteOptions
 //     println("${rsswrite.default_options().indent}")
 // ```
 pub fn default_options() -> RssWriteOptions []
-    todo("rss-nv.rsswrite.default_options")
+    RssWriteOptions {
+        indent: 2,
+        declaration: true,
+        lossy: false,
+        self_url: "",
+        generator: "",
+        include_content: true,
+        max_entries: 0 }
 
 // Compact: no indentation, a declaration, everything else as the
 // defaults. What a server sends.
@@ -93,7 +996,14 @@ pub fn default_options() -> RssWriteOptions []
 //     println("${rsswrite.compact().indent}")
 // ```
 pub fn compact() -> RssWriteOptions []
-    todo("rss-nv.rsswrite.compact")
+    RssWriteOptions {
+        indent: 0,
+        declaration: true,
+        lossy: false,
+        self_url: "",
+        generator: "",
+        include_content: true,
+        max_entries: 0 }
 
 // `o` with `lossy` set — drop what the target cannot carry and file a
 // note, rather than refusing.
@@ -105,7 +1015,14 @@ pub fn compact() -> RssWriteOptions []
 //     println("${rsswrite.with_lossy(rsswrite.default_options(), true).lossy}")
 // ```
 pub fn with_lossy(o: RssWriteOptions, lossy: Bool) -> RssWriteOptions []
-    todo("rss-nv.rsswrite.with_lossy")
+    RssWriteOptions {
+        indent: o.indent,
+        declaration: o.declaration,
+        lossy: lossy,
+        self_url: o.self_url,
+        generator: o.generator,
+        include_content: o.include_content,
+        max_entries: o.max_entries }
 
 // `o` with the feed's own address set.
 //
@@ -117,7 +1034,14 @@ pub fn with_lossy(o: RssWriteOptions, lossy: Bool) -> RssWriteOptions []
 //     println(o.self_url)
 // ```
 pub fn with_self_url(o: RssWriteOptions, url: Str) -> RssWriteOptions []
-    todo("rss-nv.rsswrite.with_self_url")
+    RssWriteOptions {
+        indent: o.indent,
+        declaration: o.declaration,
+        lossy: o.lossy,
+        self_url: url,
+        generator: o.generator,
+        include_content: o.include_content,
+        max_entries: o.max_entries }
 
 // `o` with a ceiling on how many entries are written.
 //
@@ -128,7 +1052,14 @@ pub fn with_self_url(o: RssWriteOptions, url: Str) -> RssWriteOptions []
 //     println("${rsswrite.with_max_entries(rsswrite.default_options(), 20).max_entries}")
 // ```
 pub fn with_max_entries(o: RssWriteOptions, n: Int) -> RssWriteOptions []
-    todo("rss-nv.rsswrite.with_max_entries")
+    RssWriteOptions {
+        indent: o.indent,
+        declaration: o.declaration,
+        lossy: o.lossy,
+        self_url: o.self_url,
+        generator: o.generator,
+        include_content: o.include_content,
+        max_entries: n }
 
 // What `f` carries that `target` cannot, as one fault per field.
 //
@@ -146,7 +1077,10 @@ pub fn with_max_entries(o: RssWriteOptions, n: Int) -> RssWriteOptions []
 //     println("${list.len(rsswrite.writable(rssfeed.empty_feed(), RssFormatRss20))}")
 // ```
 pub fn writable(f: rssfeed.RssFeed, target: rssfeed.RssFormat) -> [rsserror.RssFault] []
-    todo("rss-nv.rsswrite.writable")
+    let feed = feed_problems(f, target)
+    let entries = entry_problems_all(f, target)
+    let all = list.concat(feed, entries)
+    all
 
 // A feed appended to `out` in `target`'s serialisation.
 //
@@ -162,7 +1096,10 @@ pub fn writable(f: rssfeed.RssFeed, target: rssfeed.RssFormat) -> [rsserror.RssF
 // ```
 pub fn write(out: [u8], f: rssfeed.RssFeed, target: rssfeed.RssFormat,
              o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write")
+    match target
+        RssFormatRss20  => write_rss20(out, f, o)
+        RssFormatJson11 => write_json11(out, f, o)
+        _               => write_atom10(out, f, o)
 
 // A feed appended to `out` as RSS 2.0.
 //
@@ -178,7 +1115,9 @@ pub fn write(out: [u8], f: rssfeed.RssFeed, target: rssfeed.RssFormat,
 // ```
 pub fn write_rss20(out: [u8], f: rssfeed.RssFeed,
                    o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_rss20")
+    let text = rss_text(f, o)!
+    let whole = appended(out, text)
+    Ok(whole)
 
 // A feed appended to `out` as Atom 1.0.
 //
@@ -194,7 +1133,9 @@ pub fn write_rss20(out: [u8], f: rssfeed.RssFeed,
 // ```
 pub fn write_atom10(out: [u8], f: rssfeed.RssFeed,
                     o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_atom10")
+    let text = atom_text(f, o)!
+    let whole = appended(out, text)
+    Ok(whole)
 
 // A feed appended to `out` as JSON Feed 1.1.
 //
@@ -210,7 +1151,9 @@ pub fn write_atom10(out: [u8], f: rssfeed.RssFeed,
 // ```
 pub fn write_json11(out: [u8], f: rssfeed.RssFeed,
                     o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_json11")
+    let text = json_text(f, o)!
+    let whole = appended(out, text)
+    Ok(whole)
 
 // One entry appended to `out` as an RSS 2.0 `<item>`.
 //
@@ -231,7 +1174,10 @@ pub fn write_json11(out: [u8], f: rssfeed.RssFeed,
 // ```
 pub fn write_entry(out: [u8], e: rssfeed.RssEntry, target: rssfeed.RssFormat,
                    o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_entry")
+    let first = at_item_start(out)
+    let text = entry_text(e, target, o, 0, first)!
+    let whole = appended(out, text)
+    Ok(whole)
 
 // Everything before the first entry — the declaration, the root
 // element, the feed's own fields.
@@ -252,7 +1198,9 @@ pub fn write_entry(out: [u8], e: rssfeed.RssEntry, target: rssfeed.RssFormat,
 // ```
 pub fn write_head(out: [u8], f: rssfeed.RssFeed, target: rssfeed.RssFormat,
                   o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_head")
+    let text = head_text(f, target, o)!
+    let whole = appended(out, text)
+    Ok(whole)
 
 // Everything after the last entry — the closing elements.
 //
@@ -267,7 +1215,9 @@ pub fn write_head(out: [u8], f: rssfeed.RssFeed, target: rssfeed.RssFormat,
 // ```
 pub fn write_tail(out: [u8], target: rssfeed.RssFormat,
                   o: RssWriteOptions) -> Result<[u8], rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_tail")
+    let text = tail_text(target, o)
+    let whole = appended(out, text)
+    Ok(whole)
 
 // How many bytes `write` will append, without appending them.
 //
@@ -286,4 +1236,5 @@ pub fn write_tail(out: [u8], target: rssfeed.RssFormat,
 // ```
 pub fn write_len(f: rssfeed.RssFeed, target: rssfeed.RssFormat,
                  o: RssWriteOptions) -> Result<Int, rsserror.RssFault> []
-    todo("rss-nv.rsswrite.write_len")
+    let text = whole_text(f, target, o)!
+    Ok(str.len(text))

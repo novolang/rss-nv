@@ -1,9 +1,5 @@
 // rssfeed_tests.nv — the feed value, and the questions it answers.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // WHAT IS WORTH ASSERTING ABOUT A DATA STRUCTURE is the fallback
 // chains, because they are the part every feed reader reimplements and
 // the part every feed reader gets subtly different. `entry_url` has
@@ -39,7 +35,7 @@ fn test_an_empty_feed_is_empty_rather_than_absent() [io]
 @test
 fn test_a_text_carries_how_to_read_it() [io]
     test.case("characters are not markup")
-    test.assert(rssfeed.text_is_markup(rssfeed.plain("<p>")) == false)
+    test.assert(not rssfeed.text_is_markup(rssfeed.plain("<p>")))
 
     test.case("HTML is")
     test.assert(rssfeed.text_is_markup(rssfeed.html("<p>hi</p>")))
@@ -118,7 +114,7 @@ fn test_an_entry_body_prefers_content_over_summary() [io]
     test.case("and an entry with neither answers an empty plain text")
     let c = rssfeed.entry_body(rssfeed.empty_entry())
     test.assert(c.text == "")
-    test.assert(rssfeed.text_is_markup(c) == false)
+    test.assert(not rssfeed.text_is_markup(c))
 
 @test
 fn test_an_entry_is_dated_by_published_then_updated() [io]

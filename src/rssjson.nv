@@ -1,7 +1,5 @@
 // rssjson.nv — JSON Feed 1.1, the third reader and the third writer.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE VALUE IS THE STANDARD LIBRARY'S, NOT A SECOND ONE.  `JsonValueH`
 // is what `std.json.parse` answers and what an HTTP body arrives as,
 // so a caller that fetched `application/feed+json` hands this module
@@ -29,9 +27,427 @@
 // `scheme`, a link's `hreflang`, `contributors`, `rights`, and any
 // `rel` other than `alternate` and `next`. The same call names those.
 
+use std.list
+use rssdate
 use rsserror
 use rssfeed
 use rssread
+
+// ── the vocabulary ───────────────────────────────────────────────────
+
+// The two version strings.  1.0's is a prefix of 1.1's, so which one a
+// feed named is read by equality and never by `starts_with`.
+fn version_10() -> Str
+    "https://jsonfeed.org/version/1"
+
+// The other one.  See above.
+fn version_11() -> Str
+    "https://jsonfeed.org/version/1.1"
+
+// A member's string value, or the empty string when it is absent or
+// holds another JSON type.  Which member held the wrong type is a
+// separate pass, so this is the read a lenient feed gets.
+fn member_str(v: JsonValueH, key: Str) -> Str
+    json.get_str(v, key) ?? ""
+
+// A member's array value, or an empty list when it is absent or holds
+// another type.
+fn member_list(v: JsonValueH, key: Str) -> [JsonValueH]
+    json.get_list(v, key) ?? []
+
+// The members of a JSON Feed and the JSON type each one must have, in
+// the order a reader meets them.  One table per object, so the type
+// check and the read cannot drift apart.
+fn feed_members() -> ([Str], [Str])
+    (["version", "title", "home_page_url", "feed_url", "description",
+      "next_url", "icon", "favicon", "authors", "author", "language",
+      "expired", "items"],
+     ["string", "string", "string", "string", "string", "string",
+      "string", "string", "array", "object", "string", "boolean",
+      "array"])
+
+// The same for one item.  `author` is here as well as `authors` because
+// 1.0 had the single object and 1.1 replaced it with the list.
+fn item_members() -> ([Str], [Str])
+    (["id", "url", "external_url", "title", "content_html", "content_text",
+      "summary", "image", "banner_image", "date_published", "date_modified",
+      "authors", "author", "tags", "language", "attachments"],
+     ["string", "string", "string", "string", "string", "string",
+      "string", "string", "string", "string", "string", "array", "object",
+      "array", "string", "array"])
+
+// ── reading ──────────────────────────────────────────────────────────
+
+// The note or the fault one member carries when it holds the wrong
+// JSON type: a note and the member skipped, or `RssBadJsonMember`
+// naming the RFC 6901 pointer when the read is strict.  A member that
+// is absent is not a problem at all.
+fn member_check(v: JsonValueH, key: Str, wanted: Str, entry: Int,
+                o: rssread.RssOptions) -> Result<[rsserror.RssNote], rsserror.RssFault>
+    match json.get(v, key)
+        None       => Ok([])
+        Some(held) =>
+            if json.type_of(held) == wanted
+                return Ok([])
+            if o.tolerance == RssStrict
+                return Err(rsserror.fault(RssBadJsonMember("/" + key, wanted), 0, entry))
+            Ok([rsserror.note(RssNoteJsonTypeMismatch, 0, entry, "/" + key)])
+
+// Every member check of one table, in the order the table lists them,
+// so the first problem a caller meets is the first one in the source.
+fn member_checks(v: JsonValueH, names: [Str], types: [Str], entry: Int,
+                 o: rssread.RssOptions) -> Result<[rsserror.RssNote], rsserror.RssFault>
+    var out: [rsserror.RssNote] = []
+    var i = 0
+    while i < list.len(names)
+        let more = member_check(v, names[i], types[i], entry, o)!
+        list.append(out, more)
+        i = i + 1
+    Ok(out)
+
+// A list of notes through the tolerance policy: strict turns the first
+// note whose kind `rsserror.stops_strict` answers true for into a
+// fault, and lenient answers the list.  The same rule `rssread` applies
+// to the XML notes, and the copy here is what keeps the two formats'
+// strict reads answering the same fault.
+fn gate(notes: [rsserror.RssNote],
+        o: rssread.RssOptions) -> Result<[rsserror.RssNote], rsserror.RssFault>
+    if o.tolerance != RssStrict
+        return Ok(notes[:])
+    for n in notes
+        if rsserror.stops_strict(n.kind)
+            return Err(rsserror.fault(RssStrictNote(n), n.at, n.entry))
+    Ok(notes[:])
+
+// The note a date member's shape carries: JSON Feed specifies RFC
+// 3339, so any other shape is read and named.
+fn shape_notes(text: Str, shape: ?Int, entry: Int) -> [rsserror.RssNote]
+    match shape
+        Some(0) => []
+        _       => [rsserror.note(RssNoteDateWrongFormat, 0, entry, text)]
+
+// A date member as a stamp, or `None` when it is absent or reads in
+// no shape, with the note the reading carries appended to `notes`.
+// JSON Feed specifies RFC 3339 and nothing else.
+fn stamp_member(v: JsonValueH, key: Str, index: Int,
+                var notes: [rsserror.RssNote]) -> ?rssfeed.RssStamp
+    let text = member_str(v, key)
+    if text == ""
+        return None
+    match rssdate.parse_any(text)
+        Err(_) =>
+            list.push(notes, rsserror.note(RssNoteBadDate, 0, index, text))
+            None
+        Ok(st) =>
+            list.append(notes, shape_notes(text, rssdate.shape_of(text), index))
+            Some(st)
+
+// One author object as a person: JSON Feed has `name` and `url` and no
+// address member, so the address is empty.
+fn person_of(v: JsonValueH) -> rssfeed.RssPerson
+    rssfeed.person(member_str(v, "name"), "", member_str(v, "url"))
+
+// An array of author objects as people.
+fn people_of(items: [JsonValueH]) -> [rssfeed.RssPerson]
+    var out: [rssfeed.RssPerson] = []
+    for item in items
+        list.push(out, person_of(item))
+    out
+
+// The authors a feed or an item names: 1.1's `authors` array, or 1.0's
+// single `author` object as a one-element list.
+fn authors_of(v: JsonValueH) -> [rssfeed.RssPerson]
+    let many = member_list(v, "authors")
+    if list.len(many) > 0
+        return people_of(many)
+    match json.get(v, "author")
+        Some(one) => [person_of(one)]
+        None      => []
+
+// An item's or a feed's `tags` as categories: one string per tag, with
+// no scheme and no label, which is the whole of what JSON Feed has.
+fn tags_of(items: [JsonValueH]) -> [rssfeed.RssCategory]
+    var out: [rssfeed.RssCategory] = []
+    for item in items
+        list.push(out, rssfeed.category(json.to_str(item) ?? "", "", ""))
+    out
+
+// An item's `attachments` as enclosures.  `title` and
+// `duration_in_seconds` are JSON Feed's own members and have no
+// `rssfeed.enclosure` argument, so the value is written as a literal.
+fn attachments_of(items: [JsonValueH]) -> [rssfeed.RssEnclosure]
+    var out: [rssfeed.RssEnclosure] = []
+    for a in items
+        let file = RssEnclosure {
+            url: member_str(a, "url"),
+            mime: member_str(a, "mime_type"),
+            length: json.get_int(a, "size_in_bytes") ?? 0,
+            duration_s: json.get_int(a, "duration_in_seconds") ?? 0,
+            title: member_str(a, "title") }
+        list.push(out, file)
+    out
+
+// The language an item's texts carry: its own `language`, or the
+// feed's when the item has none, which is the rule 1.1 states.
+fn lang_of(item_lang: Str, feed_lang: Str) -> Str
+    if item_lang != ""
+        return item_lang
+    feed_lang
+
+// `e` with JSON Feed's own fields set.  `external_url`, `image`,
+// `banner_image` and `lang` have no `entry_with_` builder — no other
+// format has them — so the value is written as a literal.
+fn entry_json_fields(e: rssfeed.RssEntry, v: JsonValueH) -> rssfeed.RssEntry
+    RssEntry {
+        id: e.id,
+        id_is_permalink: e.id_is_permalink,
+        title: e.title,
+        links: e.links,
+        summary: e.summary,
+        content: e.content,
+        authors: e.authors,
+        contributors: e.contributors,
+        categories: e.categories,
+        published: e.published,
+        updated: e.updated,
+        enclosures: e.enclosures,
+        rights: e.rights,
+        source_id: e.source_id,
+        url: e.url,
+        external_url: member_str(v, "external_url"),
+        image: member_str(v, "image"),
+        banner_image: member_str(v, "banner_image"),
+        lang: member_str(v, "language") }
+
+// The feed's own fields out of a JSON Feed object, with no entries in
+// it.  `items` is read by the caller, so a head read on its own and a
+// whole read share this.
+fn feed_of(v: JsonValueH) -> rssfeed.RssFeed
+    let home = member_str(v, "home_page_url")
+    let language = member_str(v, "language")
+    var f = rssfeed.empty_feed()
+    f = rssfeed.with_id(f, member_str(v, "feed_url"))
+    f = rssfeed.with_title(f, rssfeed.text_in(member_str(v, "title"),
+                                              RssTextPlain, home, language))
+    f = rssfeed.with_language(f, language)
+    let described = member_str(v, "description")
+    if described != ""
+        f = rssfeed.with_subtitle(f, rssfeed.text_in(described, RssTextPlain,
+                                                     home, language))
+    if member_str(v, "feed_url") != ""
+        f = rssfeed.push_link(f, rssfeed.link(member_str(v, "feed_url"), "self", ""))
+    if home != ""
+        f = rssfeed.push_link(f, rssfeed.link(home, "alternate", ""))
+    for p in authors_of(v)
+        f = rssfeed.push_author(f, p)
+    f
+
+// `f` with the members JSON Feed alone has: `favicon` is the small
+// square image and `icon` the larger one, and none of the four has a
+// `with_` builder, so the value is written as a literal.
+fn json_members(f: rssfeed.RssFeed, v: JsonValueH) -> rssfeed.RssFeed
+    RssFeed {
+        id: f.id,
+        title: f.title,
+        subtitle: f.subtitle,
+        links: f.links,
+        authors: f.authors,
+        contributors: f.contributors,
+        categories: f.categories,
+        updated: f.updated,
+        published: f.published,
+        generator: f.generator,
+        icon: member_str(v, "favicon"),
+        logo: member_str(v, "icon"),
+        rights: f.rights,
+        language: f.language,
+        ttl_minutes: f.ttl_minutes,
+        next_url: member_str(v, "next_url"),
+        expired: json.get_bool(v, "expired") ?? false,
+        entries: f.entries }
+
+// The note a missing item id carries: 1.1 requires the member, and
+// 1.0 does not, so a guess at an identity is noted as a guess.
+fn id_note(needs_id: Bool, taken: Str, index: Int) -> rsserror.RssNote
+    if needs_id
+        return rsserror.note(RssNoteMissingRequired, 0, index, "/id")
+    rsserror.note(RssNoteSyntheticId, 0, index, taken)
+
+// One item as an entry, with the notes a lenient read files: a
+// synthetic id when the item has none, or a missing required member
+// when the feed is 1.1 and one is required, plus the date notes.
+fn entry_of(v: JsonValueH, index: Int, head: rssfeed.RssFeed,
+            needs_id: Bool) -> (rssfeed.RssEntry, [rsserror.RssNote])
+    var notes: [rsserror.RssNote] = []
+    var e = rssfeed.empty_entry()
+    let named = member_str(v, "id")
+    if named == ""
+        let taken = member_str(v, "url")
+        e = rssfeed.entry_with_id(e, taken, taken != "")
+        list.push(notes, id_note(needs_id, taken, index))
+    else
+        e = rssfeed.entry_with_id(e, named, false)
+    let base = rssfeed.site_url(head)
+    let lang = lang_of(member_str(v, "language"), head.language)
+    e = rssfeed.entry_with_title(e, rssfeed.text_in(member_str(v, "title"),
+                                                    RssTextPlain, base, lang))
+    let address = member_str(v, "url")
+    if address != ""
+        e = rssfeed.entry_with_url(e, address)
+    let markup = member_str(v, "content_html")
+    let characters = member_str(v, "content_text")
+    if markup != ""
+        e = rssfeed.entry_with_content(e, rssfeed.text_in(markup, RssTextHtml,
+                                                          base, lang))
+    else if characters != ""
+        e = rssfeed.entry_with_content(e, rssfeed.text_in(characters, RssTextPlain,
+                                                          base, lang))
+    let short = member_str(v, "summary")
+    if short != ""
+        e = rssfeed.entry_with_summary(e, rssfeed.text_in(short, RssTextPlain,
+                                                          base, lang))
+    for p in authors_of(v)
+        e = rssfeed.entry_push_author(e, p)
+    for c in tags_of(member_list(v, "tags"))
+        e = rssfeed.entry_push_category(e, c)
+    for a in attachments_of(member_list(v, "attachments"))
+        e = rssfeed.entry_push_enclosure(e, a)
+    let published = stamp_member(v, "date_published", index, var notes)
+    match published
+        Some(st) =>
+            e = rssfeed.entry_with_published(e, st)
+        None     => ()
+    let changed = stamp_member(v, "date_modified", index, var notes)
+    match changed
+        Some(st) =>
+            e = rssfeed.entry_with_updated(e, st)
+        None     => ()
+    let whole = entry_json_fields(e, v)
+    (whole, notes)
+
+// ── writing ──────────────────────────────────────────────────────────
+
+// Which member a content text goes out as.  JSON Feed splits the one
+// field in two, and plain characters are the `content_text` spelling.
+fn content_member(t: rssfeed.RssText) -> Str
+    if t.kind == RssTextPlain
+        return "content_text"
+    "content_html"
+
+// Author objects out of people: `name` and `url`, and no address
+// member to write one into.
+fn people_values(people: [rssfeed.RssPerson]) -> [Any]
+    var out: [Any] = []
+    for p in people
+        var members: [Any] = []
+        if p.name != ""
+            list.push(members, ("name", json.string(p.name)))
+        if p.uri != ""
+            list.push(members, ("url", json.string(p.uri)))
+        list.push(out, json.object(members))
+    out
+
+// Tag strings out of categories: JSON Feed's tags are bare strings.
+fn terms_of(cs: [rssfeed.RssCategory]) -> [Any]
+    var out: [Any] = []
+    for c in cs
+        list.push(out, json.string(c.term))
+    out
+
+// Attachment objects out of enclosures.  `url` and `mime_type` are
+// required and always written; the rest only when the feed said.
+fn attachment_values(items: [rssfeed.RssEnclosure]) -> [Any]
+    var out: [Any] = []
+    for a in items
+        var members: [Any] = []
+        list.push(members, ("url", json.string(a.url)))
+        list.push(members, ("mime_type", json.string(a.mime)))
+        if a.title != ""
+            list.push(members, ("title", json.string(a.title)))
+        if a.length > 0
+            list.push(members, ("size_in_bytes", json.int(a.length)))
+        if a.duration_s > 0
+            list.push(members, ("duration_in_seconds", json.int(a.duration_s)))
+        list.push(out, json.object(members))
+    out
+
+// One entry as a JSON Feed item.  `id` is written even when it is
+// empty, because 1.1 requires the member, and `content_html` is the
+// spelling of everything that is not plain characters.
+fn entry_value(e: rssfeed.RssEntry) -> JsonValueH
+    var members: [Any] = []
+    list.push(members, ("id", json.string(e.id)))
+    if e.url != ""
+        list.push(members, ("url", json.string(e.url)))
+    if e.external_url != ""
+        list.push(members, ("external_url", json.string(e.external_url)))
+    if e.title.text != ""
+        list.push(members, ("title", json.string(e.title.text)))
+    match e.content
+        Some(t) => list.push(members, (content_member(t), json.string(t.text)))
+        None    => ()
+    match e.summary
+        Some(t) => list.push(members, ("summary", json.string(t.text)))
+        None    => ()
+    if e.image != ""
+        list.push(members, ("image", json.string(e.image)))
+    if e.banner_image != ""
+        list.push(members, ("banner_image", json.string(e.banner_image)))
+    match e.published
+        Some(st) => list.push(members, ("date_published", json.string(rssdate.format_rfc3339(st))))
+        None     => ()
+    match e.updated
+        Some(st) => list.push(members, ("date_modified", json.string(rssdate.format_rfc3339(st))))
+        None     => ()
+    if list.len(e.authors) > 0
+        list.push(members, ("authors", json.array(people_values(e.authors))))
+    if list.len(e.categories) > 0
+        list.push(members, ("tags", json.array(terms_of(e.categories))))
+    if e.lang != ""
+        list.push(members, ("language", json.string(e.lang)))
+    if list.len(e.enclosures) > 0
+        list.push(members, ("attachments", json.array(attachment_values(e.enclosures))))
+    json.object(members)
+
+// Every entry as an item, in the order they arrive.
+fn entry_values(entries: [rssfeed.RssEntry]) -> [Any]
+    var out: [Any] = []
+    for e in entries
+        list.push(out, entry_value(e))
+    out
+
+// A feed as a JSON object, in the order 1.1 lists the members and with
+// `items` last, which is where a writer appending one entry at a time
+// cuts the document.
+fn feed_value(f: rssfeed.RssFeed) -> JsonValueH
+    var members: [Any] = []
+    list.push(members, ("version", json.string(version_11())))
+    list.push(members, ("title", json.string(f.title.text)))
+    let home = rssfeed.site_url(f)
+    if home != ""
+        list.push(members, ("home_page_url", json.string(home)))
+    let own = rssfeed.self_url(f)
+    if own != ""
+        list.push(members, ("feed_url", json.string(own)))
+    else if f.id != ""
+        list.push(members, ("feed_url", json.string(f.id)))
+    match f.subtitle
+        Some(t) => list.push(members, ("description", json.string(t.text)))
+        None    => ()
+    if f.next_url != ""
+        list.push(members, ("next_url", json.string(f.next_url)))
+    if f.logo != ""
+        list.push(members, ("icon", json.string(f.logo)))
+    if f.icon != ""
+        list.push(members, ("favicon", json.string(f.icon)))
+    if list.len(f.authors) > 0
+        list.push(members, ("authors", json.array(people_values(f.authors))))
+    if f.language != ""
+        list.push(members, ("language", json.string(f.language)))
+    if f.expired
+        list.push(members, ("expired", json.bool(true)))
+    list.push(members, ("items", json.array(entry_values(f.entries))))
+    json.object(members)
 
 // The version strings this module reads: JSON Feed 1.0's
 // `https://jsonfeed.org/version/1` and 1.1's `…/1.1`.
@@ -49,7 +465,7 @@ use rssread
 //     println("${list.len(rssjson.versions())}")
 // ```
 pub fn versions() -> [Str] []
-    todo("rss-nv.rssjson.versions")
+    [version_10(), version_11()]
 
 // A feed out of a parsed JSON value.
 //
@@ -67,7 +483,34 @@ pub fn versions() -> [Str] []
 // ```
 pub fn read_value(root: JsonValueH,
                   o: rssread.RssOptions) -> Result<rssread.RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssjson.read_value")
+    let found = member_str(root, "version")
+    if not is_feed(root)
+        return Err(rsserror.fault(RssNotJsonFeed(found), 0, 0 - 1))
+    let (names, types) = feed_members()
+    var notes = member_checks(root, names, types, 0 - 1, o)!
+    let head = json_members(feed_of(root), root)
+    if head.title.text == ""
+        list.push(notes, rsserror.note(RssNoteMissingRequired, 0, 0 - 1, "/title"))
+    let items = member_list(root, "items")
+    let (item_names, item_types) = item_members()
+    var feed = head
+    var i = 0
+    for item in items
+        if o.max_entries > 0 and i >= o.max_entries
+            break
+        list.append(notes, member_checks(item, item_names, item_types, i, o)!)
+        let (e, more) = entry_of(item, i, head, found == version_11())
+        list.append(notes, more)
+        feed = rssfeed.push_entry(feed, e)
+        i = i + 1
+    if o.max_entries > 0 and list.len(items) > o.max_entries
+        list.push(notes, rsserror.note(RssNoteEntriesTruncated, 0, 0 - 1, ""))
+    let kept = gate(notes, o)!
+    Ok(RssRead {
+        feed: feed,
+        format: RssFormatJson11,
+        notes: kept,
+        declared_encoding: "" })
 
 // A feed out of JSON text — `std.json.parse` and then `read_value`,
 // with a parse failure reported as an `RssNotJsonFeed` fault rather
@@ -85,7 +528,9 @@ pub fn read_value(root: JsonValueH,
 // ```
 pub fn read_text(source: Str,
                  o: rssread.RssOptions) -> Result<rssread.RssRead, rsserror.RssFault> []
-    todo("rss-nv.rssjson.read_text")
+    match json.parse(source)
+        None    => Err(rsserror.fault(RssNotJsonFeed(""), 0, 0 - 1))
+        Some(v) => read_value(v, o)
 
 // A feed as a JSON value, for a caller that wants the tree rather than
 // the bytes.
@@ -100,7 +545,7 @@ pub fn read_text(source: Str,
 //         Err(_) => println("no")
 // ```
 pub fn to_value(f: rssfeed.RssFeed) -> Result<JsonValueH, rsserror.RssFault> []
-    todo("rss-nv.rssjson.to_value")
+    Ok(feed_value(f))
 
 // One entry as a JSON Feed item value.
 //
@@ -117,7 +562,7 @@ pub fn to_value(f: rssfeed.RssFeed) -> Result<JsonValueH, rsserror.RssFault> []
 //         Err(_) => println("no")
 // ```
 pub fn entry_to_value(e: rssfeed.RssEntry) -> Result<JsonValueH, rsserror.RssFault> []
-    todo("rss-nv.rssjson.entry_to_value")
+    Ok(entry_value(e))
 
 // One JSON Feed item value as an entry.
 //
@@ -135,7 +580,12 @@ pub fn entry_to_value(e: rssfeed.RssEntry) -> Result<JsonValueH, rsserror.RssFau
 // ```
 pub fn entry_from_value(item: JsonValueH,
                         o: rssread.RssOptions) -> Result<rssfeed.RssEntry, rsserror.RssFault> []
-    todo("rss-nv.rssjson.entry_from_value")
+    let (names, types) = item_members()
+    let found = member_checks(item, names, types, 0, o)!
+    let (e, more) = entry_of(item, 0, rssfeed.empty_feed(), false)
+    let all = list.concat(found, more)
+    gate(all, o)!
+    Ok(e)
 
 // Whether `root` is a JSON Feed at all — a `version` member naming one
 // of `versions()`.
@@ -152,7 +602,8 @@ pub fn entry_from_value(item: JsonValueH,
 //         None    => println("bad json")
 // ```
 pub fn is_feed(root: JsonValueH) -> Bool []
-    todo("rss-nv.rssjson.is_feed")
+    let found = member_str(root, "version")
+    found == version_11() or found == version_10()
 
 // The JSON Feed members this package does not read, as RFC 6901 JSON
 // Pointers: the `_`-prefixed extension objects the specification
@@ -170,4 +621,4 @@ pub fn is_feed(root: JsonValueH) -> Bool []
 //     println("${list.len(rssjson.unread_members())}")
 // ```
 pub fn unread_members() -> [Str] []
-    todo("rss-nv.rssjson.unread_members")
+    ["/hubs", "/user_comment", "/_"]

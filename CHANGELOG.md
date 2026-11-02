@@ -5,6 +5,82 @@ All notable changes to rss-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Changed
+
+- Internal: ladders rewritten as `match`, the character, declaration and stream lookups answer an optional instead of -1, and errors are propagated with `!`. The `-1` that public notes and faults hold for no entry is unchanged.
+
+## 0.1.0 — 2026-10-11
+
+The bodies land.  Every `todo()` under `src/` is replaced, the six
+modules are the package, `stability` moves from `draft` to
+`experimental`, and the manifest requires `novo >= 0.20.2`.
+
+Nothing in the interface moved: every signature and every effect row is
+the one 0.0.1 published, and this release is the implementation of what
+that one described.  The seven suites under `tests/` are 120 `@test`s,
+all green with no leak line, and the merged line coverage of `src/` is
+2094 of 2106 instrumented lines.
+
+### Added
+
+- `rssfeed` — the one feed value and its questions: `entry_url`,
+  `entry_body`, `entry_when`, `newest`, `sorted_entries`, `self_url`
+  and `site_url`, over the builders they are assembled from.
+- `rssread` — the whole-document readers over `xmltree`, the streaming
+  door over `xmlparse.next_event`, and `sniff`, which names the format
+  of a source before any feed is built.  `RssTolerance` is the policy:
+  `RssLenient` reads what a browser would render and files a note per
+  decision, `RssStrict` stops at the first note
+  `rsserror.stops_strict` answers true for, and `would_fail_strict`
+  recomputes feedparser's single `bozo` flag from the note list.
+- `rssjson` — JSON Feed 1.0 and 1.1 read and written over the standard
+  library's `JsonValueH`, with `unread_members` naming what does not
+  survive a round trip.
+- `rsswrite` — the three writers into a caller's buffer, the fragment
+  writers they are built from, and `writable`, which answers every
+  field a target cannot carry before a caller commits to it.
+- `rssdate` — RFC 822 in both directions, which RSS 2.0 specifies and
+  calendar-nv does not have, beside RFC 3339 through calendar-nv and
+  `parse_any` over the ordered shapes `formats()` names.
+- `rsserror` — the note vocabulary, and `stops_strict`, the one table
+  that decides which notes a strict read refuses.
+- `tests/rss_edge_tests.nv` — the tables, the corners and the
+  refusals: the note and strictness tables, the date shapes, the
+  streaming door at its seams, and the options a caller can only reach
+  by building `RssOptions` itself.
+
+### Changed
+
+- **Thirteen `== false` comparisons across four suites are spelled
+  `not`.**  The 0.20.2 linter raises `redundant-bool` on each and
+  suggests exactly that rewrite, which is the same predicate.  All
+  thirteen are pre-existing — the released copies carry the same
+  counts at the same lines, `rssread` 5, `rsserror` 4, `rssfeed` 2 and
+  `rssjson` 2 — and no assertion's meaning changed.
+
+### Known
+
+- **Twelve lines under `src/` are excused rather than covered**, each
+  with a `// cov: skip` above it and a reason, and `novo pkg publish`
+  reports them per region.  Ten are in `rssread`: a tag scan that
+  starts at byte zero and so cannot reach the end first, an attribute
+  value xml-nv refuses before the reader decodes it, three node
+  lookups whose index comes from the walk that just answered it, the
+  arm of a node-kind match whose kinds are all listed above it, a zone
+  read reached only for a date that parsed, an item index read only
+  past the entry ceiling, and the two document arms a caller's own
+  gate has already refused.  Two are in `rssdate`: a zone token the
+  caller answered empty before asking for its letters, and a format
+  string that is a constant, so `strfmt` cannot refuse it.
+- **A bare reference XML does not define is refused, lenient or
+  strict**, in a read and in a stream alike: `<title>a &foo; b</title>`
+  is a `not-xml` fault rather than a note, because a document whose
+  references are undeclared is not XML and so is not a tolerance
+  question.  One inside a section that keeps it as written is held and
+  named with `RssNoteUndeclaredEntity`.
+
 ## 0.0.4 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

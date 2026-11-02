@@ -1,0 +1,27 @@
+// hostile_tests.nv — feeds that nest, or that carry very
+// many entries or links.
+
+use std.test
+use rssread
+use rsserror
+
+fn settled(r: Result<RssRead, RssFault>) -> Bool
+    match r
+        Ok(_)  => true
+        Err(_) => true
+
+@test
+fn test_deep() [io]
+    test.assert(settled(rssread.read("<rss version=\"2.0\"><channel><item>" + "<a>".repeat(200000) + "</a>".repeat(200000) + "</item></channel></rss>")))
+
+@test
+fn test_many_entries() [io]
+    test.assert(settled(rssread.read("<rss version=\"2.0\"><channel><title>t</title>" + "<item><title>a</title><link>http://x/y</link></item>".repeat(20000) + "</channel></rss>")))
+
+@test
+fn test_atom_links() [io]
+    test.assert(settled(rssread.read("<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>t</title><entry><title>a</title>" + "<link href=\"http://x/y\"/>".repeat(20000) + "</entry></feed>")))
+
+@test
+fn test_rfc_date() [io]
+    test.assert(settled(rssread.read("<rss version=\"2.0\"><channel><item><pubDate>Mon, 01 Jan 99999999999999999999 00:00:00 +99999999</pubDate></item></channel></rss>")))

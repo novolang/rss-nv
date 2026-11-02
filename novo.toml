@@ -1,15 +1,10 @@
 [package]
 name        = "rss-nv"
-version     = "0.0.4"
-description = "RSS 2.0, Atom 1.0 and JSON Feed 1.1 read into one feed value and written back out of it, over xml-nv's events: every human-readable string carries whether it is characters, HTML or XHTML, feedparser's tolerance is an enum with a note list rather than one flag, and the writers append to a caller's buffer.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "RSS 2.0, Atom 1.0 and JSON Feed 1.1 read into one feed value and written back out of it, over xml-nv's events: every human-readable string carries whether it is characters, HTML or XHTML, feedparser's tolerance is an enum with a note list rather than one flag, and the writers append to a caller's buffer."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`.  Nothing here fetches a feed: a reader takes the bytes the
 # caller already has and a writer appends to the caller's buffer, so
@@ -32,7 +27,7 @@ category    = "web"
 tags        = ["rss", "atom", "jsonfeed", "feed", "feedparser", "syndication", "xml", "sans-io"]
 repository  = "https://github.com/novolang/rss-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

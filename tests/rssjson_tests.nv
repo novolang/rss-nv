@@ -1,10 +1,6 @@
 // rssjson_tests.nv — JSON Feed 1.1, and what does not survive the
 // trip to and from the XML formats.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE VECTORS ARE THE SPECIFICATION'S OWN EXAMPLES.  JSON Feed 1.1 is
 // short enough that its examples cover most of it, and the ones worth
 // asserting are the places it differs from the XML formats: an item
@@ -36,7 +32,7 @@ fn test_a_json_feed_is_recognised_by_its_version_member() [io]
     test.case("and a JSON object with no version is not a feed")
     match json.parse("{\"title\":\"b\"}")
         None    => test.assert(false)
-        Some(v) => test.assert(rssjson.is_feed(v) == false)
+        Some(v) => test.assert(not rssjson.is_feed(v))
 
 @test
 fn test_a_value_with_no_version_is_refused_by_name() [io]
@@ -71,7 +67,7 @@ fn test_content_text_and_content_html_land_on_one_field_with_a_kind() [io]
         Err(_) => test.assert(false)
         Ok(r)  =>
             for e in r.feed.entries
-                test.assert(rssfeed.text_is_markup(rssfeed.entry_body(e)) == false)
+                test.assert(not rssfeed.text_is_markup(rssfeed.entry_body(e)))
 
 @test
 fn test_a_json_feed_reads_into_the_same_value_the_xml_readers_produce() [io]

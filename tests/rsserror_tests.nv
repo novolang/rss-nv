@@ -1,9 +1,5 @@
 // rsserror_tests.nv — one vocabulary, and the table that splits it.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // `stops_strict` IS THE POLICY, and it is the one function in this
 // package whose answers are worth writing down one at a time: each
 // `true` is a feed a strict reader will refuse, and a publisher has to
@@ -22,10 +18,10 @@ fn test_the_strict_table_is_total_and_names_both_sides() [io]
     test.assert(rsserror.stops_strict(RssNoteMissingRequired))
 
     test.case("an unknown element does not — every real feed has one")
-    test.assert(rsserror.stops_strict(RssNoteUnknownElement) == false)
+    test.assert(not rsserror.stops_strict(RssNoteUnknownElement))
 
     test.case("nor does a resolved relative reference, which is a repair")
-    test.assert(rsserror.stops_strict(RssNoteRelativeUrl) == false)
+    test.assert(not rsserror.stops_strict(RssNoteRelativeUrl))
 
     test.case("and the kinds that do are published as a list a publisher can print")
     let strict = rsserror.strict_kinds()
@@ -73,10 +69,10 @@ fn test_a_fault_names_its_kind_and_its_place() [io]
 @test
 fn test_what_a_lenient_read_could_have_survived() [io]
     test.case("a document that is not XML is not a tolerance question")
-    test.assert(rsserror.is_recoverable(RssRdfRefused) == false)
+    test.assert(not rsserror.is_recoverable(RssRdfRefused))
 
     test.case("nor is Atom 0.3, whose three dates cannot be mapped onto two")
-    test.assert(rsserror.is_recoverable(RssAtomDraftRefused) == false)
+    test.assert(not rsserror.is_recoverable(RssAtomDraftRefused))
 
     test.case("a strict refusal is recoverable — that is what makes a retry sensible")
     let n = rsserror.note(RssNoteBadDate, 0, 0, "yesterday")

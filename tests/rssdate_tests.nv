@@ -1,9 +1,5 @@
 // rssdate_tests.nv — the date strings feeds actually carry.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: rss-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE VECTORS ARE feedparser's OWN, from its date-parsing suite, which
 // is the part of feedparser with the widest test coverage because it
 // is the part every feed in the world stresses differently.  The
